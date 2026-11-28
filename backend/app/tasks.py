@@ -4861,6 +4861,44 @@ TestConcurrentConnectionsTask = test_concurrent_connections_task
 Test_concurrent_connections_task = test_concurrent_connections_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Verify FCM Integration Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.verify_fcm_integration_task",
+)
+def verify_fcm_integration_task(
+    tenant_id: Optional[str] = None,
+    tech_id: Optional[str] = None,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task to verify FCM push integration and configuration."""
+    from app.services.fcm import verify_fcm_integration
+    return verify_fcm_integration(
+        tenant_id=tenant_id,
+        tech_id=tech_id,
+        title=title,
+        body=body,
+        run_checks=run_checks,
+    )
+
+
+from app.services.fcm import (
+    DEFAULT_FCM_VERIFICATION_CONFIG,
+    verify_fcm_integration,
+    get_fcm_verification_config,
+    get_fcm_verification_status,
+    VerifyFCMIntegration,
+    Verify_fcm_integration,
+)
+
+VerifyFCMIntegrationTask = verify_fcm_integration_task
+Verify_fcm_integration_task = verify_fcm_integration_task
+
+
 
 
 

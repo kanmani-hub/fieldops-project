@@ -18,6 +18,14 @@ from ..redis_client import get_redis_client
 from ..context import correlation_id_ctx
 
 from .preferences import get_technician_preferences
+from .fcm import (
+    DEFAULT_FCM_VERIFICATION_CONFIG,
+    verify_fcm_integration,
+    get_fcm_verification_config,
+    get_fcm_verification_status,
+    VerifyFCMIntegration,
+    Verify_fcm_integration,
+)
 
 from .ai.integrations.communication_integration import (
     CommunicationIntegration,
@@ -1161,7 +1169,9 @@ class NotificationRouter:
                 )
                 .filter(
                     Technician.tech_id
-                    == event.technician_id
+                    == event.technician_id,
+                    Technician.tenant_id
+                    == event.tenant_id,
                 )
                 .first()
             )
@@ -1184,6 +1194,7 @@ class NotificationRouter:
                 get_technician_preferences(
                     db,
                     technician.tech_id,
+                    tenant_id=event.tenant_id,
                 )
             )
 
@@ -1245,7 +1256,9 @@ class NotificationRouter:
                     )
                     .filter(
                         Technician.tech_id
-                        == event.technician_id
+                        == event.technician_id,
+                        Technician.tenant_id
+                        == event.tenant_id,
                     )
                     .first()
                 )
@@ -1257,6 +1270,7 @@ class NotificationRouter:
                     get_technician_preferences(
                         db,
                         technician.tech_id,
+                        tenant_id=event.tenant_id,
                     )
                 )
 
@@ -1542,7 +1556,9 @@ class NotificationRouter:
                 )
                 .filter(
                     Technician.tech_id
-                    == event.technician_id
+                    == event.technician_id,
+                    Technician.tenant_id
+                    == event.tenant_id,
                 )
                 .first()
             )
@@ -1607,6 +1623,35 @@ class NotificationRouter:
             if len(title) > 50:
                 logger.error(
                     "Final push title exceeds the transport "
+                    "limit. Delivery was skipped. job_id=%s",
+                    event.job_id,
+                )
+    
+                return False
+    
+            # --------------------------------------------------
+            # Validate push body
+            # --------------------------------------------------
+    
+            body = (
+                communication
+                .decision
+                .output
+                .body
+            )
+    
+            if not body or not isinstance(body, str) or not body.strip():
+                logger.error(
+                    "Safe push communication did not contain "
+                    "a body. Delivery was skipped. job_id=%s",
+                    event.job_id,
+                )
+    
+                return False
+    
+            if len(body) > 160:
+                logger.error(
+                    "Final push body exceeds the transport "
                     "limit. Delivery was skipped. job_id=%s",
                     event.job_id,
                 )

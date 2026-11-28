@@ -55,7 +55,10 @@ from ..services.ai.integrations.communication_integration import (
     CommunicationIntegrationError,
 )
 from ..services.fcm import (
+    get_fcm_verification_config,
+    get_fcm_verification_status,
     send_job_assignment_notification,
+    verify_fcm_integration,
 )
 from ..services.twilio_sms import (
     send_job_assignment_sms,
@@ -633,6 +636,7 @@ async def send_push_notification(
         job_id=str(
             job.id
         ),
+        tenant_id=x_tenant_id,
         job_title=_job_title(
             job
         ),
@@ -1277,3 +1281,46 @@ def queue_bulk_sms(
         "recipient_count": len(payload.recipients),
         "task_id": task.id,
     }
+
+
+# ==========================================================
+# FCM Integration Verification Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/fcm/verify")
+def get_fcm_verification_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status for Verify FCM integration."""
+    _ = authorization
+    return get_fcm_verification_status()
+
+
+@router.get("/notifications/fcm/config")
+def get_fcm_verification_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return sanitized FCM configuration and credential verification status."""
+    _ = authorization
+    return get_fcm_verification_config()
+
+
+@router.post("/notifications/fcm/verify")
+def post_verify_fcm_integration_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Verify FCM integration end-to-end (credentials, payload limits, and tenant technician token)."""
+    _ = authorization
+    body = payload or {}
+    return verify_fcm_integration(
+        db=db,
+        tenant_id=x_tenant_id or body.get("tenant_id"),
+        tech_id=body.get("tech_id"),
+        title=body.get("title"),
+        body=body.get("body"),
+        run_checks=True,
+    )

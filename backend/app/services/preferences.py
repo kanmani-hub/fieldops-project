@@ -12,9 +12,17 @@ DEFAULT_PREFS = {
     "email_enabled": False
 }
 
-def get_technician_preferences(db: Session, tech_id: str) -> dict:
+def get_technician_preferences(
+    db: Session,
+    tech_id: str,
+    tenant_id: str | None = None,
+) -> dict:
     redis_client = get_redis_client()
-    cache_key = f"tech:prefs:{tech_id}"
+    cache_key = (
+        f"tech:prefs:{tenant_id}:{tech_id}"
+        if tenant_id
+        else f"tech:prefs:{tech_id}"
+    )
     
     if redis_client:
         try:
@@ -24,8 +32,19 @@ def get_technician_preferences(db: Session, tech_id: str) -> dict:
         except Exception as e:
             logger.error(f"Redis get error for {cache_key}: {e}")
 
-    tech = db.query(Technician).filter(Technician.tech_id == tech_id).first()
-    prefs = DEFAULT_PREFS
+    if tenant_id:
+        tech = (
+            db.query(Technician)
+            .filter(
+                Technician.tech_id == tech_id,
+                Technician.tenant_id == tenant_id,
+            )
+            .first()
+        )
+    else:
+        tech = db.query(Technician).filter(Technician.tech_id == tech_id).first()
+
+    prefs = dict(DEFAULT_PREFS)
     if tech and tech.notification_preferences:
         prefs = tech.notification_preferences
 
@@ -37,8 +56,25 @@ def get_technician_preferences(db: Session, tech_id: str) -> dict:
             
     return prefs
 
-def update_technician_preferences(db: Session, tech_id: str, new_prefs: dict, updated_by: str) -> dict:
-    tech = db.query(Technician).filter(Technician.tech_id == tech_id).first()
+def update_technician_preferences(
+    db: Session,
+    tech_id: str,
+    new_prefs: dict,
+    updated_by: str,
+    tenant_id: str | None = None,
+) -> dict:
+    if tenant_id:
+        tech = (
+            db.query(Technician)
+            .filter(
+                Technician.tech_id == tech_id,
+                Technician.tenant_id == tenant_id,
+            )
+            .first()
+        )
+    else:
+        tech = db.query(Technician).filter(Technician.tech_id == tech_id).first()
+
     if not tech:
         return None
 
@@ -46,7 +82,7 @@ def update_technician_preferences(db: Session, tech_id: str, new_prefs: dict, up
     
     # Audit log
     audit = PreferenceAuditLog(
-        tenant_id=tech.tenant_id or "tenant-1",
+        tenant_id=tech.tenant_id or tenant_id or "tenant-1",
         tech_id=tech_id,
         updated_by=updated_by,
         old_preferences=old_prefs,
@@ -60,7 +96,11 @@ def update_technician_preferences(db: Session, tech_id: str, new_prefs: dict, up
 
     # Invalidate cache
     redis_client = get_redis_client()
-    cache_key = f"tech:prefs:{tech_id}"
+    cache_key = (
+        f"tech:prefs:{tenant_id}:{tech_id}"
+        if tenant_id
+        else f"tech:prefs:{tech_id}"
+    )
     if redis_client:
         try:
             redis_client.delete(cache_key)
