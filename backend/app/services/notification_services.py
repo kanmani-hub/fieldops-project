@@ -26,6 +26,14 @@ from .fcm import (
     VerifyFCMIntegration,
     Verify_fcm_integration,
 )
+from .sms.twilio_service import (
+    DEFAULT_TWILIO_SMS_VERIFICATION_CONFIG,
+    verify_twilio_sms_integration,
+    get_twilio_sms_verification_config,
+    get_twilio_sms_verification_status,
+    VerifyTwilioSMSIntegration,
+    Verify_twilio_sms_integration,
+)
 
 from .ai.integrations.communication_integration import (
     CommunicationIntegration,
@@ -1819,6 +1827,7 @@ class NotificationRouter:
                     effective_message=message_body,
                     category=category,
                     on_retry=publish_sms_retry,
+                    tenant_id=event.tenant_id,
                 )
 
                 if isinstance(delivery_result, dict):

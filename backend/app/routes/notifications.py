@@ -76,7 +76,12 @@ from app.services.inbound_customer_communication import (
 from app.services.inbound_technician_communication import handle_technician_sms
 from app.services.communication_delivery import enqueue_tracked_sms
 from app.services.socket_manager import sio
-from app.services.sms.twilio_service import TwilioSMSService
+from app.services.sms.twilio_service import (
+    TwilioSMSService,
+    get_twilio_sms_verification_config,
+    get_twilio_sms_verification_status,
+    verify_twilio_sms_integration,
+)
 from app.tasks import send_sms_async, send_bulk_sms_async
 
 
@@ -749,9 +754,10 @@ async def send_sms_notification(
         ),
         tech_ids=technician_ids,
         correlation_id=correlation_id,
-        message_body=(
+        effective_message=(
             safe_result.decision.message
         ),
+        tenant_id=x_tenant_id,
     )
 
 
@@ -1322,5 +1328,46 @@ def post_verify_fcm_integration_endpoint(
         tech_id=body.get("tech_id"),
         title=body.get("title"),
         body=body.get("body"),
+        run_checks=True,
+    )
+
+
+# ==========================================================
+# Twilio SMS Integration Verification Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/sms/verify")
+def get_twilio_sms_verification_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status for Verify Twilio SMS integration."""
+    _ = authorization
+    return get_twilio_sms_verification_status()
+
+
+@router.get("/notifications/sms/config")
+def get_twilio_sms_verification_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return sanitized Twilio SMS configuration and credential verification status."""
+    _ = authorization
+    return get_twilio_sms_verification_config()
+
+
+@router.post("/notifications/sms/verify")
+def post_verify_twilio_sms_integration_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Verify Twilio SMS integration (credentials, E.164 normalization, length limits, dry-run/test mode)."""
+    _ = authorization
+    body = payload or {}
+    return verify_twilio_sms_integration(
+        phone_number=body.get("phone_number"),
+        body=body.get("body"),
+        tenant_id=x_tenant_id or body.get("tenant_id"),
+        correlation_id=body.get("correlation_id"),
         run_checks=True,
     )

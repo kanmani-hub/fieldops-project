@@ -9,6 +9,17 @@ from ..logger import logger
 from ..models import Technician, SMSDelivery
 from ..redis_client import get_redis_client
 from .preferences import get_technician_preferences
+from .sms.twilio_service import (
+    DEFAULT_TWILIO_SMS_VERIFICATION_CONFIG,
+    SMS_MAX_LENGTH,
+    MAX_SMS_RETRIES,
+    mask_phone_number,
+    verify_twilio_sms_integration,
+    get_twilio_sms_verification_config,
+    get_twilio_sms_verification_status,
+    VerifyTwilioSMSIntegration,
+    Verify_twilio_sms_integration,
+)
 
 # Environment variables
 TWILIO_ACCOUNT_SID = os.getenv('TWILIO_ACCOUNT_SID', 'AC_dummy_account_sid')
@@ -82,17 +93,26 @@ def dispatch_twilio_message(to_phone: str, body: str) -> str:
     )
     return response.sid
 
-def check_rate_limit(redis_client, tech_id: str) -> bool:
+def check_rate_limit(
+    redis_client,
+    tech_id: str,
+    tenant_id: str | None = None,
+) -> bool:
     """Check if the technician has exceeded 10 SMS per minute."""
     if not redis_client:
         return True # pass if no redis
-    
-    key = f"rate_limit:sms:{tech_id}"
+
+    norm_tenant = str(tenant_id).strip() if tenant_id else None
+    key = (
+        f"rate_limit:sms:{norm_tenant}:{tech_id}"
+        if norm_tenant
+        else f"rate_limit:sms:{tech_id}"
+    )
     try:
         count = redis_client.get(key)
         if count and int(count) >= 10:
             return False
-            
+
         pipe = redis_client.pipeline()
         pipe.incr(key)
         pipe.expire(key, 60) # 60 seconds
@@ -114,11 +134,28 @@ async def send_job_assignment_sms(
     effective_message: str | None = None,
     category: CommunicationMessageCategory = CommunicationMessageCategory.STANDARD,
     on_retry=None,
+    tenant_id: str | None = None,
 ) -> dict:
     correlation_id = correlation_id or str(uuid.uuid4())
+    norm_tenant = str(tenant_id).strip() if tenant_id is not None else None
+    if tenant_id is not None and not norm_tenant:
+        raise ValueError("tenant_id must not be empty.")
+    bounded_retries = max(1, min(int(max_retries or 1), 5))
     log_extra = {"correlation_id": correlation_id, "job_id": job_id}
-    
-    techs = db.query(Technician).filter(Technician.tech_id.in_(tech_ids)).all()
+    if norm_tenant:
+        log_extra["tenant_id"] = norm_tenant
+
+    if norm_tenant:
+        techs = (
+            db.query(Technician)
+            .filter(
+                Technician.tech_id.in_(tech_ids),
+                Technician.tenant_id == norm_tenant,
+            )
+            .all()
+        )
+    else:
+        techs = db.query(Technician).filter(Technician.tech_id.in_(tech_ids)).all()
     
     redis_client = get_redis_client()
     
@@ -176,12 +213,16 @@ async def send_job_assignment_sms(
             continue
             
         # Check explicit preference
-        prefs = get_technician_preferences(db, tech.tech_id)
+        prefs = (
+            get_technician_preferences(db, tech.tech_id, tenant_id=norm_tenant)
+            if norm_tenant
+            else get_technician_preferences(db, tech.tech_id)
+        )
         if not prefs.get("sms_enabled", True):
             logger.info(f"Skipping tech {tech.tech_id} (SMS notifications disabled via preferences)", extra=log_extra)
             failed_count += 1
             continue
-            
+
         # Check Valid Phone Number
         if not validate_phone_number(tech.phone_number):
             logger.warning(
@@ -191,16 +232,16 @@ async def send_job_assignment_sms(
                 )
             failed_count += 1
             continue
-            
+
         # Check Rate Limit
-        if not check_rate_limit(redis_client, tech.tech_id):
+        if not check_rate_limit(redis_client, tech.tech_id, tenant_id=norm_tenant):
             logger.warning("Rate limit exceeded. Skipping SMS.", extra=log_extra)
             failed_count += 1
             continue
-            
+
         # Ready to send
         delivery = SMSDelivery(
-            tenant_id=tech.tenant_id or "tenant-1",
+            tenant_id=norm_tenant or tech.tenant_id or "tenant-1",
             tech_id=tech.tech_id,
             job_id=str(job_id),
             status="queued"
@@ -208,11 +249,11 @@ async def send_job_assignment_sms(
         db.add(delivery)
         db.commit()
         db.refresh(delivery)
-        
+
         # We process sends individually per tech to respect rate limits and individual tracking
         success = False
-        
-        for attempt in range(max_retries):
+
+        for attempt in range(bounded_retries):
             # Enforce delivery policy before every attempt
             decision = policy_service.evaluate(
                 channel="SMS", 

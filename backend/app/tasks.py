@@ -4899,6 +4899,44 @@ VerifyFCMIntegrationTask = verify_fcm_integration_task
 Verify_fcm_integration_task = verify_fcm_integration_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Verify Twilio SMS Integration Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.verify_twilio_sms_integration_task",
+)
+def verify_twilio_sms_integration_task(
+    phone_number: Optional[str] = None,
+    body: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task to verify Twilio SMS integration and configuration."""
+    from app.services.sms.twilio_service import verify_twilio_sms_integration
+    return verify_twilio_sms_integration(
+        phone_number=phone_number,
+        body=body,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.sms.twilio_service import (
+    DEFAULT_TWILIO_SMS_VERIFICATION_CONFIG,
+    verify_twilio_sms_integration,
+    get_twilio_sms_verification_config,
+    get_twilio_sms_verification_status,
+    VerifyTwilioSMSIntegration,
+    Verify_twilio_sms_integration,
+)
+
+VerifyTwilioSMSIntegrationTask = verify_twilio_sms_integration_task
+Verify_twilio_sms_integration_task = verify_twilio_sms_integration_task
+
+
 
 
 
