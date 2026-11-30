@@ -4977,6 +4977,50 @@ VerifySendGridEmailIntegrationTask = verify_sendgrid_email_integration_task
 Verify_sendgrid_email_integration_task = verify_sendgrid_email_integration_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Delivery Tracking Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_delivery_tracking_task",
+)
+def add_notification_delivery_tracking_task(
+    tenant_id: Optional[str] = None,
+    delivery_id: Optional[int] = None,
+    job_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    status: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for notification delivery lifecycle tracking."""
+    from app.services.notification_services import track_notification_delivery
+    return track_notification_delivery(
+        tenant_id=tenant_id,
+        delivery_id=delivery_id,
+        job_id=job_id,
+        recipient_id=recipient_id,
+        channel=channel,
+        status=status,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_DELIVERY_TRACKING_CONFIG,
+    DELIVERY_LIFECYCLE_STATUSES,
+    track_notification_delivery,
+    add_notification_delivery_tracking,
+    get_delivery_tracking_config,
+    get_delivery_tracking_status,
+    AddNotificationDeliveryTracking,
+    Add_notification_delivery_tracking,
+)
+
+AddNotificationDeliveryTrackingTask = add_notification_delivery_tracking_task
+Add_notification_delivery_tracking_task = add_notification_delivery_tracking_task
+
+
 
 
 

@@ -83,8 +83,12 @@ from app.services.sms.twilio_service import (
     verify_twilio_sms_integration,
 )
 from app.services.notification_services import (
+    NotificationDeliveryTracker,
+    get_delivery_tracking_config,
+    get_delivery_tracking_status,
     get_sendgrid_email_verification_config,
     get_sendgrid_email_verification_status,
+    track_notification_delivery,
     verify_sendgrid_email_integration,
 )
 from app.tasks import send_sms_async, send_bulk_sms_async
@@ -1418,3 +1422,100 @@ def post_verify_sendgrid_email_integration_endpoint(
         correlation_id=body.get("correlation_id"),
         run_checks=True,
     )
+
+
+# ==========================================================
+# Notification Delivery Tracking Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/deliveries/tracking")
+def get_notification_delivery_tracking_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status contract for Add notification delivery tracking."""
+    _ = authorization
+    return get_delivery_tracking_status()
+
+
+@router.get("/notifications/deliveries/config")
+def get_notification_delivery_tracking_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return operational delivery tracking configuration."""
+    _ = authorization
+    return get_delivery_tracking_config()
+
+
+@router.get("/notifications/deliveries")
+def list_notification_deliveries_endpoint(
+    job_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 50,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """List tenant-scoped notification delivery lifecycle traces."""
+    _ = authorization
+    try:
+        tracker = NotificationDeliveryTracker(db)
+        deliveries = tracker.list_deliveries(
+            tenant_id=x_tenant_id,
+            job_id=job_id,
+            recipient_id=recipient_id,
+            channel=channel,
+            status=status,
+            limit=limit,
+        )
+        return {
+            "status": "TRACKED",
+            "tenant_id": x_tenant_id,
+            "count": len(deliveries),
+            "deliveries": deliveries,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.get("/notifications/deliveries/{delivery_id}")
+def get_notification_delivery_by_id_endpoint(
+    delivery_id: int,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Get a single tenant-scoped delivery lifecycle trace by ID."""
+    _ = authorization
+    tracker = NotificationDeliveryTracker(db)
+    record = tracker.get_delivery(delivery_id=delivery_id, tenant_id=x_tenant_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Notification delivery not found.")
+    return record
+
+
+@router.post("/notifications/deliveries/track")
+def post_track_notification_delivery_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Query or verify notification delivery tracking state through Notification Services."""
+    _ = authorization
+    body = payload or {}
+    try:
+        return track_notification_delivery(
+            db=db,
+            tenant_id=x_tenant_id or body.get("tenant_id"),
+            delivery_id=body.get("delivery_id"),
+            job_id=body.get("job_id"),
+            recipient_id=body.get("recipient_id"),
+            channel=body.get("channel"),
+            status=body.get("status"),
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))

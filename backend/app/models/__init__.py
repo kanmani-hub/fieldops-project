@@ -19,6 +19,7 @@ from ..models_legacy import (  # noqa: F401
     NotificationDelivery,
     SMSDelivery,
     InAppNotification,
+    NotificationChannelDelivery,
     NotificationTemplate,
     TemplateVersion,
     PreferenceAuditLog,

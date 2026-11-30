@@ -1,9 +1,10 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 import asyncio
 import json
 import os
+import re
 import uuid
 import logging
 
@@ -25,7 +26,15 @@ except ImportError:  # pragma: no cover - optional fallback if uninstalled
 from .email.smtp_email import EmailResult
 
 from ..database import SessionLocal
-from ..models import AuditEvent, Technician, User, InAppNotification
+from ..models import (
+    AuditEvent,
+    InAppNotification,
+    NotificationChannelDelivery,
+    NotificationDelivery,
+    SMSDelivery,
+    Technician,
+    User,
+)
 from ..redis_client import get_redis_client
 from ..context import correlation_id_ctx
 
@@ -627,6 +636,672 @@ VerifySendGridEmailIntegration = verify_sendgrid_email_integration
 Verify_sendgrid_email_integration = verify_sendgrid_email_integration
 verify_sendgrid_status = get_sendgrid_email_verification_status
 verify_email_integration = verify_sendgrid_email_integration
+
+
+# ======================================================
+# Notification Delivery Tracking Lifecycle
+# ======================================================
+
+DELIVERY_LIFECYCLE_STATUSES: tuple[str, ...] = (
+    "QUEUED",
+    "SENT",
+    "DELIVERED",
+    "FAILED",
+    "RETRYING",
+)
+
+DEFAULT_DELIVERY_TRACKING_CONFIG: dict[str, Any] = {
+    "status": "TRACKED",
+    "delivery_statuses": list(DELIVERY_LIFECYCLE_STATUSES),
+}
+
+TRACKABLE_DELIVERY_CHANNELS = frozenset({"push", "sms", "email", "in_app"})
+TERMINAL_DELIVERY_STATES = frozenset({"DELIVERED", "FAILED"})
+
+_DELIVERY_STATUS_NORMALIZATION_MAP: dict[str, str] = {
+    "queued": "QUEUED",
+    "pending": "QUEUED",
+    "attempted": "SENT",
+    "sending": "SENT",
+    "accepted": "SENT",
+    "sent": "SENT",
+    "delivered": "DELIVERED",
+    "failed": "FAILED",
+    "undelivered": "FAILED",
+    "error": "FAILED",
+    "permanent_failure": "FAILED",
+    "retried": "RETRYING",
+    "retry": "RETRYING",
+    "retrying": "RETRYING",
+}
+
+_DELIVERY_STATUS_TO_DB: dict[str, str] = {
+    "QUEUED": "queued",
+    "SENT": "sent",
+    "DELIVERED": "delivered",
+    "FAILED": "failed",
+    "RETRYING": "retrying",
+}
+
+_EMAIL_REDACT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SG_KEY_REDACT_RE = re.compile(r"SG\.[A-Za-z0-9._-]{4,}")
+_SECRET_KV_REDACT_RE = re.compile(
+    r"(?i)\b(authorization|bearer|token|api[_-]?key|password|secret)\b\s*[:=]?\s*\S+"
+)
+
+
+def normalize_delivery_status(raw_status: str | None) -> str:
+    """Normalize delivery lifecycle status to canonical QUEUED|SENT|DELIVERED|FAILED|RETRYING."""
+    if not raw_status or not isinstance(raw_status, str):
+        raise ValueError("Delivery status must not be empty.")
+    clean = raw_status.strip().lower()
+    canonical = _DELIVERY_STATUS_NORMALIZATION_MAP.get(clean)
+    if canonical is None:
+        raise ValueError(f"Unsupported notification delivery status: {raw_status}")
+    return canonical
+
+
+def to_db_delivery_status(canonical_status: str) -> str:
+    """Convert canonical uppercase delivery status to durable DB column value."""
+    normalized = normalize_delivery_status(canonical_status)
+    return _DELIVERY_STATUS_TO_DB[normalized]
+
+
+def build_delivery_idempotency_key(
+    *,
+    tenant_id: str,
+    channel: str,
+    recipient_id: str,
+    notification_id: str | None = None,
+    job_id: str | None = None,
+    source_id: str | None = None,
+) -> str:
+    """Build a deterministic identifier so retries trace to the same delivery record."""
+    norm_tenant = str(tenant_id or "").strip()
+    norm_channel = str(channel or "").strip().lower()
+    norm_recipient = str(recipient_id or "").strip()
+    anchor = (
+        str(notification_id).strip()
+        if notification_id and str(notification_id).strip()
+        else str(source_id).strip()
+        if source_id and str(source_id).strip()
+        else f"job:{str(job_id).strip()}"
+        if job_id is not None and str(job_id).strip()
+        else str(uuid.uuid4())
+    )
+    return f"{norm_tenant}:{anchor}:{norm_channel}:{norm_recipient}"
+
+
+def sanitize_delivery_error(raw_error: str | None) -> str | None:
+    """Strip credentials, tokens, and email PII from persisted error reasons."""
+    if raw_error is None:
+        return None
+    text = str(raw_error).strip()
+    if not text:
+        return None
+    text = _SG_KEY_REDACT_RE.sub("SG.***", text)
+    text = _SECRET_KV_REDACT_RE.sub(lambda m: f"{m.group(1)}=***", text)
+    text = _EMAIL_REDACT_RE.sub(lambda m: mask_email_address(m.group(0)), text)
+    return text[:500]
+
+
+class NotificationDeliveryTracker:
+    """
+    Authoritative PostgreSQL-backed lifecycle tracker for outbound notifications.
+    Supports QUEUED -> SENT -> DELIVERED / RETRYING -> FAILED with strict tenant isolation.
+    """
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    @staticmethod
+    def _serialize_delivery(
+        delivery: NotificationChannelDelivery,
+        notification: InAppNotification | None = None,
+        *,
+        duplicate: bool = False,
+    ) -> dict[str, Any]:
+        metadata = (
+            getattr(notification, "notification_metadata", None)
+            if notification is not None
+            else None
+        )
+        if not isinstance(metadata, dict):
+            metadata = {}
+        raw_status = str(getattr(delivery, "status", "queued") or "queued")
+        try:
+            canonical_status = normalize_delivery_status(raw_status)
+        except ValueError:
+            canonical_status = "SENT"
+
+        created_at = getattr(delivery, "created_at", None)
+        updated_at = getattr(delivery, "updated_at", None)
+        return {
+            "delivery_id": getattr(delivery, "id", None),
+            "notification_id": getattr(delivery, "notification_id", None),
+            "idempotency_key": getattr(delivery, "idempotency_key", None),
+            "tenant_id": getattr(delivery, "tenant_id", None),
+            "job_id": (
+                getattr(notification, "job_id", None)
+                if notification is not None
+                else metadata.get("job_id")
+            ),
+            "recipient_id": getattr(delivery, "recipient_id", None),
+            "channel": getattr(delivery, "channel", None),
+            "status": canonical_status,
+            "raw_status": raw_status.lower(),
+            "provider_id": getattr(delivery, "provider_id", None),
+            "attempts": int(getattr(delivery, "attempts", 0) or 0),
+            "error_message": sanitize_delivery_error(
+                getattr(delivery, "error_message", None)
+            ),
+            "correlation_id": metadata.get("correlation_id"),
+            "status_history": list(metadata.get("status_history") or []),
+            "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
+            "duplicate": duplicate,
+        }
+
+    def _emit_lifecycle_update(
+        self,
+        *,
+        delivery: NotificationChannelDelivery,
+        canonical_status: str,
+        correlation_id: str | None = None,
+    ) -> None:
+        try:
+            broadcast_status = (
+                "RETRIED" if canonical_status == "RETRYING" else canonical_status
+            )
+            send_notification_updates(
+                notification_id=str(delivery.notification_id),
+                status=broadcast_status,
+                tenant_id=str(delivery.tenant_id),
+                channel=str(delivery.channel),
+                recipient_id=str(delivery.recipient_id),
+                attempt=int(getattr(delivery, "attempts", 0) or 0),
+                error_reason=sanitize_delivery_error(
+                    getattr(delivery, "error_message", None)
+                ),
+                provider_id=getattr(delivery, "provider_id", None),
+                correlation_id=correlation_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Notification delivery broadcast skipped safely: %s",
+                type(exc).__name__,
+            )
+
+    def _append_metadata_history(
+        self,
+        notification: InAppNotification | None,
+        *,
+        status: str,
+        provider_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None:
+        if notification is None:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        meta = dict(getattr(notification, "notification_metadata", None) or {})
+        if correlation_id:
+            meta["correlation_id"] = str(correlation_id)
+        history = list(meta.get("status_history") or [])
+        entry: dict[str, Any] = {"status": status, "timestamp": now_iso}
+        if provider_id:
+            entry["provider_id"] = str(provider_id)
+        history.append(entry)
+        meta["status_history"] = history[-25:]
+        notification.notification_metadata = meta
+
+    def queue_delivery(
+        self,
+        *,
+        tenant_id: str,
+        channel: str,
+        recipient_id: str,
+        recipient_role: str = "customer",
+        notification_id: str | None = None,
+        job_id: str | None = None,
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        title: str = "Notification",
+    ) -> dict[str, Any]:
+        norm_tenant = str(tenant_id or "").strip()
+        norm_recipient = str(recipient_id or "").strip()
+        norm_channel = str(channel or "").strip().lower()
+        norm_role = str(recipient_role or "customer").strip().lower() or "customer"
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+        if not norm_recipient:
+            raise ValueError("recipient_id must not be empty.")
+        if norm_channel not in TRACKABLE_DELIVERY_CHANNELS:
+            raise ValueError(f"Unsupported notification channel: {channel}")
+
+        key = (
+            str(idempotency_key).strip()
+            if idempotency_key and str(idempotency_key).strip()
+            else build_delivery_idempotency_key(
+                tenant_id=norm_tenant,
+                channel=norm_channel,
+                recipient_id=norm_recipient,
+                notification_id=notification_id,
+                job_id=job_id,
+            )
+        )
+        notif_id = (
+            str(notification_id).strip()
+            if notification_id and str(notification_id).strip()
+            else str(uuid.uuid5(uuid.NAMESPACE_URL, f"fieldops:delivery:{key}"))
+        )
+
+        existing = (
+            self.db.query(NotificationChannelDelivery)
+            .filter(
+                NotificationChannelDelivery.idempotency_key == key,
+                NotificationChannelDelivery.tenant_id == norm_tenant,
+            )
+            .first()
+        )
+        parent_notif = self.db.get(InAppNotification, notif_id)
+        if existing is not None:
+            existing_status = normalize_delivery_status(existing.status)
+            if existing_status in {"QUEUED", "SENT", "DELIVERED"}:
+                return self._serialize_delivery(
+                    existing, parent_notif, duplicate=True
+                )
+            existing.status = "queued"
+            existing.error_message = None
+            existing.updated_at = datetime.now(timezone.utc)
+            self._append_metadata_history(
+                parent_notif,
+                status="QUEUED",
+                correlation_id=correlation_id,
+            )
+            self.db.commit()
+            self.db.refresh(existing)
+            self._emit_lifecycle_update(
+                delivery=existing,
+                canonical_status="QUEUED",
+                correlation_id=correlation_id,
+            )
+            return self._serialize_delivery(
+                existing, parent_notif, duplicate=False
+            )
+
+        now = datetime.now(timezone.utc)
+        if parent_notif is None:
+            meta: dict[str, Any] = {
+                "channel": norm_channel,
+                "status_history": [
+                    {"status": "QUEUED", "timestamp": now.isoformat()}
+                ],
+            }
+            if correlation_id:
+                meta["correlation_id"] = str(correlation_id)
+            if job_id is not None:
+                meta["job_id"] = str(job_id)
+            parent_notif = InAppNotification(
+                id=notif_id,
+                tenant_id=norm_tenant,
+                job_id=str(job_id) if job_id is not None else None,
+                type="delivery_tracked",
+                title=str(title or "Notification")[:200],
+                body="Notification queued for delivery.",
+                status="UNREAD",
+                priority="NORMAL",
+                recipient_id=norm_recipient,
+                recipient_role=norm_role,
+                group_key=f"delivery:{norm_channel}:{job_id or notif_id}"[:100],
+                notification_metadata=meta,
+            )
+            self.db.add(parent_notif)
+            self.db.flush()
+
+        delivery = NotificationChannelDelivery(
+            tenant_id=norm_tenant,
+            notification_id=notif_id,
+            channel=norm_channel,
+            recipient_id=norm_recipient,
+            status="queued",
+            attempts=0,
+            idempotency_key=key,
+            created_at=now,
+            updated_at=now,
+        )
+        self.db.add(delivery)
+        self.db.commit()
+        self.db.refresh(delivery)
+
+        logger.info(
+            "Notification delivery queued",
+            extra={
+                "tenant_id": norm_tenant,
+                "delivery_id": delivery.id,
+                "notification_id": notif_id,
+                "channel": norm_channel,
+                "job_id": str(job_id) if job_id is not None else None,
+                "correlation_id": correlation_id,
+            },
+        )
+        self._emit_lifecycle_update(
+            delivery=delivery,
+            canonical_status="QUEUED",
+            correlation_id=correlation_id,
+        )
+        return self._serialize_delivery(delivery, parent_notif, duplicate=False)
+
+    def transition_status(
+        self,
+        *,
+        delivery_id: int,
+        tenant_id: str,
+        status: str,
+        provider_id: str | None = None,
+        error_message: str | None = None,
+        correlation_id: str | None = None,
+        increment_attempt: bool | None = None,
+    ) -> dict[str, Any]:
+        norm_tenant = str(tenant_id or "").strip()
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+        canonical = normalize_delivery_status(status)
+        db_status = to_db_delivery_status(canonical)
+
+        delivery = (
+            self.db.query(NotificationChannelDelivery)
+            .filter(
+                NotificationChannelDelivery.id == int(delivery_id),
+                NotificationChannelDelivery.tenant_id == norm_tenant,
+            )
+            .first()
+        )
+        if delivery is None:
+            raise ValueError("Delivery record not found for tenant.")
+
+        notification = self.db.get(
+            InAppNotification, getattr(delivery, "notification_id", None)
+        )
+        current_canonical = normalize_delivery_status(delivery.status)
+        if current_canonical == "DELIVERED" and canonical != "DELIVERED":
+            return self._serialize_delivery(
+                delivery, notification, duplicate=True
+            )
+
+        should_increment = (
+            increment_attempt
+            if increment_attempt is not None
+            else canonical in {"SENT", "RETRYING"}
+        )
+        if should_increment:
+            delivery.attempts = int(getattr(delivery, "attempts", 0) or 0) + 1
+
+        if provider_id is not None and str(provider_id).strip():
+            delivery.provider_id = str(provider_id).strip()[:255]
+
+        if canonical in {"SENT", "DELIVERED", "QUEUED"}:
+            delivery.error_message = None
+        elif error_message is not None:
+            delivery.error_message = sanitize_delivery_error(error_message)
+
+        delivery.status = db_status
+        delivery.updated_at = datetime.now(timezone.utc)
+        self._append_metadata_history(
+            notification,
+            status=canonical,
+            provider_id=delivery.provider_id,
+            correlation_id=correlation_id,
+        )
+        self.db.commit()
+        self.db.refresh(delivery)
+
+        logger.info(
+            "Notification delivery status updated",
+            extra={
+                "tenant_id": norm_tenant,
+                "delivery_id": delivery.id,
+                "notification_id": delivery.notification_id,
+                "channel": delivery.channel,
+                "status": canonical,
+                "provider_id": delivery.provider_id,
+                "attempts": delivery.attempts,
+                "correlation_id": correlation_id,
+            },
+        )
+        self._emit_lifecycle_update(
+            delivery=delivery,
+            canonical_status=canonical,
+            correlation_id=correlation_id,
+        )
+        return self._serialize_delivery(delivery, notification, duplicate=False)
+
+    def record_attempt(
+        self,
+        *,
+        delivery_id: int,
+        tenant_id: str,
+        provider_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.transition_status(
+            delivery_id=delivery_id,
+            tenant_id=tenant_id,
+            status="SENT",
+            provider_id=provider_id,
+            correlation_id=correlation_id,
+            increment_attempt=True,
+        )
+
+    def mark_delivered(
+        self,
+        *,
+        delivery_id: int,
+        tenant_id: str,
+        provider_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.transition_status(
+            delivery_id=delivery_id,
+            tenant_id=tenant_id,
+            status="DELIVERED",
+            provider_id=provider_id,
+            correlation_id=correlation_id,
+            increment_attempt=False,
+        )
+
+    def mark_retrying(
+        self,
+        *,
+        delivery_id: int,
+        tenant_id: str,
+        error_message: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.transition_status(
+            delivery_id=delivery_id,
+            tenant_id=tenant_id,
+            status="RETRYING",
+            error_message=error_message,
+            correlation_id=correlation_id,
+            increment_attempt=True,
+        )
+
+    def mark_failed(
+        self,
+        *,
+        delivery_id: int,
+        tenant_id: str,
+        error_message: str | None = None,
+        provider_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.transition_status(
+            delivery_id=delivery_id,
+            tenant_id=tenant_id,
+            status="FAILED",
+            provider_id=provider_id,
+            error_message=error_message,
+            correlation_id=correlation_id,
+            increment_attempt=False,
+        )
+
+    def get_delivery(
+        self,
+        *,
+        delivery_id: int,
+        tenant_id: str,
+    ) -> dict[str, Any] | None:
+        norm_tenant = str(tenant_id or "").strip()
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+        delivery = (
+            self.db.query(NotificationChannelDelivery)
+            .filter(
+                NotificationChannelDelivery.id == int(delivery_id),
+                NotificationChannelDelivery.tenant_id == norm_tenant,
+            )
+            .first()
+        )
+        if delivery is None:
+            return None
+        notification = self.db.get(
+            InAppNotification, getattr(delivery, "notification_id", None)
+        )
+        return self._serialize_delivery(delivery, notification, duplicate=False)
+
+    def list_deliveries(
+        self,
+        *,
+        tenant_id: str,
+        job_id: str | None = None,
+        recipient_id: str | None = None,
+        channel: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        norm_tenant = str(tenant_id or "").strip()
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+
+        query = self.db.query(NotificationChannelDelivery).filter(
+            NotificationChannelDelivery.tenant_id == norm_tenant
+        )
+        if recipient_id and str(recipient_id).strip():
+            query = query.filter(
+                NotificationChannelDelivery.recipient_id == str(recipient_id).strip()
+            )
+        if channel and str(channel).strip():
+            clean_channel = str(channel).strip().lower()
+            if clean_channel not in TRACKABLE_DELIVERY_CHANNELS:
+                raise ValueError(f"Unsupported notification channel: {channel}")
+            query = query.filter(NotificationChannelDelivery.channel == clean_channel)
+        if status and str(status).strip():
+            db_status = to_db_delivery_status(status)
+            query = query.filter(NotificationChannelDelivery.status == db_status)
+
+        safe_limit = max(1, min(int(limit or 50), 200))
+        rows = (
+            query.order_by(NotificationChannelDelivery.id.desc())
+            .limit(safe_limit)
+            .all()
+        )
+        results: list[dict[str, Any]] = []
+        target_job = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
+        for row in rows:
+            notif = self.db.get(InAppNotification, getattr(row, "notification_id", None))
+            serialized = self._serialize_delivery(row, notif, duplicate=False)
+            if target_job and str(serialized.get("job_id") or "") != target_job:
+                continue
+            results.append(serialized)
+        return results
+
+
+def get_delivery_tracking_config() -> dict[str, Any]:
+    """Return operational configuration for Notification Delivery Tracking."""
+    return {
+        "status": "TRACKED",
+        "delivery_statuses": list(DELIVERY_LIFECYCLE_STATUSES),
+        "trackable_channels": sorted(TRACKABLE_DELIVERY_CHANNELS),
+        "terminal_statuses": sorted(TERMINAL_DELIVERY_STATES),
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+        "pii_logging_redacted": True,
+        "default_contract": dict(DEFAULT_DELIVERY_TRACKING_CONFIG),
+    }
+
+
+def get_delivery_tracking_status() -> dict[str, Any]:
+    """Return canonical status contract for Add notification delivery tracking."""
+    return {
+        "status": "TRACKED",
+        "delivery_statuses": list(DELIVERY_LIFECYCLE_STATUSES),
+    }
+
+
+def track_notification_delivery(
+    db: Session | None = None,
+    *,
+    tenant_id: str | None = None,
+    delivery_id: int | None = None,
+    job_id: str | None = None,
+    recipient_id: str | None = None,
+    channel: str | None = None,
+    status: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add notification delivery tracking.
+    Expected Output (JSON):
+    {
+        "status": "TRACKED",
+        "delivery_statuses": ["QUEUED", "SENT", "DELIVERED", "FAILED", "RETRYING"]
+    }
+    """
+    if not run_checks:
+        return get_delivery_tracking_status()
+
+    checks: dict[str, Any] = {
+        "lifecycle_statuses": list(DELIVERY_LIFECYCLE_STATUSES),
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+    }
+    if status is not None:
+        checks["status_normalized"] = normalize_delivery_status(status)
+
+    tracked_records: list[dict[str, Any]] = []
+    if db is not None and tenant_id and str(tenant_id).strip():
+        tracker = NotificationDeliveryTracker(db)
+        if delivery_id is not None:
+            record = tracker.get_delivery(
+                delivery_id=int(delivery_id),
+                tenant_id=str(tenant_id).strip(),
+            )
+            if record is not None:
+                tracked_records = [record]
+        else:
+            tracked_records = tracker.list_deliveries(
+                tenant_id=str(tenant_id).strip(),
+                job_id=job_id,
+                recipient_id=recipient_id,
+                channel=channel,
+                status=status,
+            )
+        checks["tenant_id"] = str(tenant_id).strip()
+        checks["tracked_count"] = len(tracked_records)
+
+    return {
+        "status": "TRACKED",
+        "delivery_statuses": list(DELIVERY_LIFECYCLE_STATUSES),
+        "checks": checks,
+        "deliveries": tracked_records,
+    }
+
+
+add_notification_delivery_tracking = track_notification_delivery
+AddNotificationDeliveryTracking = track_notification_delivery
+Add_notification_delivery_tracking = track_notification_delivery
+get_notification_delivery_tracking_config = get_delivery_tracking_config
+get_notification_delivery_tracking_status = get_delivery_tracking_status
 
 # ======================================================
 # Event Publisher
