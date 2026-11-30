@@ -33,6 +33,8 @@ FCM_PERMANENT_ERROR_CODES = frozenset(
     {
         "DeviceNotRegistered",
         "InvalidRegistration",
+        "InvalidCredentials",
+        "MessageTooBig",
         "MismatchSenderId",
         "NotRegistered",
         "UnregisteredError",
@@ -40,6 +42,21 @@ FCM_PERMANENT_ERROR_CODES = frozenset(
         "SenderIdMismatchError",
     }
 )
+
+FCM_TRANSIENT_ERROR_CODES = frozenset(
+    {
+        "UnavailableError",
+        "InternalError",
+        "DeadlineExceededError",
+        "ThirdPartyAuthError",
+        "QuotaExceededError",
+        "TimeoutError",
+        "ConnectionError",
+        "OSError",
+    }
+)
+
+DEFAULT_NOTIFICATION_RETRY_MAX = 3
 
 DEFAULT_FCM_VERIFICATION_CONFIG: dict[str, str] = {
     "status": "VERIFIED",
@@ -254,6 +271,7 @@ async def send_job_assignment_notification(
     notification_body: str | None = None,
     notification_type: str = "job_assignment",
     priority: str = "HIGH",
+    idempotency_key: str | None = None,
 ) -> dict:
     correlation_id = correlation_id or str(uuid.uuid4())
     norm_tenant = str(tenant_id or "").strip()
@@ -275,6 +293,29 @@ async def send_job_assignment_notification(
 
     if not tech_ids:
         return {"sent": 0, "failed": 0, "delivery_ids": []}
+
+    idem_redis_client = None
+    idem_cache_key = None
+    if idempotency_key and str(idempotency_key).strip():
+        idem_cache_key = f"fcm_idem:{norm_tenant}:{str(idempotency_key).strip()}"
+        try:
+            from ..redis_client import get_redis_client
+
+            idem_redis_client = get_redis_client()
+            if idem_redis_client:
+                cached = idem_redis_client.get(idem_cache_key)
+                if cached:
+                    if isinstance(cached, bytes):
+                        cached = cached.decode("utf-8")
+                    prior = json.loads(cached)
+                    if isinstance(prior, dict) and int(prior.get("sent", 0)) > 0:
+                        return {**prior, "duplicate": True}
+        except Exception as redis_exc:
+            logger.warning(
+                "FCM idempotency check unavailable: %s",
+                type(redis_exc).__name__,
+                extra=log_extra,
+            )
 
     technicians = (
         db.query(Technician)
@@ -340,30 +381,52 @@ async def send_job_assignment_notification(
             # Support native Firebase Cloud Messaging when firebase_admin is initialized and token is valid
             firebase_status = ensure_firebase_initialized()
             if firebase_status.get("firebase_initialized") and is_valid_fcm_token(token):
-                try:
-                    from firebase_admin import messaging  # type: ignore
+                fcm_message_id = None
+                fcm_last_exc: Exception | None = None
+                fcm_permanent = False
+                for attempt in range(bounded_retries):
+                    try:
+                        from firebase_admin import messaging  # type: ignore
 
-                    device_type = str(getattr(tech, "device_type", "") or "").lower()
-                    android_cfg = (
-                        messaging.AndroidConfig(
-                            priority="high" if safe_priority == "HIGH" else "normal",
-                            notification=messaging.AndroidNotification(
-                                channel_id=ANDROID_CHANNEL_ID,
-                            ),
+                        device_type = str(getattr(tech, "device_type", "") or "").lower()
+                        android_cfg = (
+                            messaging.AndroidConfig(
+                                priority="high" if safe_priority == "HIGH" else "normal",
+                                notification=messaging.AndroidNotification(
+                                    channel_id=ANDROID_CHANNEL_ID,
+                                ),
+                            )
+                            if device_type == "android"
+                            else None
                         )
-                        if device_type == "android"
-                        else None
-                    )
-                    fcm_msg = messaging.Message(
-                        token=token,
-                        notification=messaging.Notification(
-                            title=safe_title,
-                            body=safe_body,
-                        ),
-                        data={k: str(v) for k, v in data_payload.items()},
-                        android=android_cfg,
-                    )
-                    fcm_message_id = await asyncio.to_thread(messaging.send, fcm_msg)
+                        fcm_msg = messaging.Message(
+                            token=token,
+                            notification=messaging.Notification(
+                                title=safe_title,
+                                body=safe_body,
+                            ),
+                            data={k: str(v) for k, v in data_payload.items()},
+                            android=android_cfg,
+                        )
+                        fcm_message_id = await asyncio.to_thread(messaging.send, fcm_msg)
+                        fcm_last_exc = None
+                        break
+                    except Exception as fcm_exc:
+                        fcm_last_exc = fcm_exc
+                        err_name = type(fcm_exc).__name__
+                        fcm_permanent = err_name in FCM_PERMANENT_ERROR_CODES
+                        is_transient = err_name in FCM_TRANSIENT_ERROR_CODES or not fcm_permanent
+                        if fcm_permanent or not is_transient or attempt + 1 >= bounded_retries:
+                            break
+                        logger.warning(
+                            "Transient FCM failure, scheduling exponential retry attempt=%s/%s",
+                            attempt + 2,
+                            bounded_retries,
+                            extra={**log_extra, "technician_id": tech.tech_id, "error_type": err_name},
+                        )
+                        await asyncio.sleep(2**attempt)
+
+                if fcm_last_exc is None:
                     sent_count += 1
                     delivery_ids.append(
                         _record_delivery(
@@ -376,37 +439,36 @@ async def send_job_assignment_notification(
                         )
                     )
                     continue
-                except Exception as fcm_exc:
-                    err_name = type(fcm_exc).__name__
-                    is_permanent = err_name in FCM_PERMANENT_ERROR_CODES
-                    if is_permanent:
-                        db.query(Technician).filter(
-                            Technician.tech_id == tech.tech_id,
-                            Technician.tenant_id == norm_tenant,
-                            Technician.fcm_token == token,
-                        ).update(
-                            {"fcm_token": None, "device_type": None},
-                            synchronize_session=False,
-                        )
-                        db.commit()
-                    failed_count += 1
-                    logger.warning(
-                        "FCM push delivery failed token=%s permanent=%s",
-                        mask_push_token(token),
-                        is_permanent,
-                        extra={**log_extra, "technician_id": tech.tech_id, "error_type": err_name},
+
+                err_name = type(fcm_last_exc).__name__
+                if fcm_permanent:
+                    db.query(Technician).filter(
+                        Technician.tech_id == tech.tech_id,
+                        Technician.tenant_id == norm_tenant,
+                        Technician.fcm_token == token,
+                    ).update(
+                        {"fcm_token": None, "device_type": None},
+                        synchronize_session=False,
                     )
-                    delivery_ids.append(
-                        _record_delivery(
-                            db,
-                            tenant_id=norm_tenant,
-                            technician_id=str(tech.tech_id),
-                            job_id=str(job_id),
-                            status="failed",
-                            error_message=f"FCM error: {err_name}"[:500],
-                        )
+                    db.commit()
+                failed_count += 1
+                logger.warning(
+                    "FCM push delivery failed token=%s permanent=%s",
+                    mask_push_token(token),
+                    fcm_permanent,
+                    extra={**log_extra, "technician_id": tech.tech_id, "error_type": err_name},
+                )
+                delivery_ids.append(
+                    _record_delivery(
+                        db,
+                        tenant_id=norm_tenant,
+                        technician_id=str(tech.tech_id),
+                        job_id=str(job_id),
+                        status="failed",
+                        error_message=f"FCM error: {err_name}"[:500],
                     )
-                    continue
+                )
+                continue
 
             failed_count += 1
             logger.warning(
@@ -547,11 +609,25 @@ async def send_job_assignment_notification(
             )
         )
 
-    return {
+    result_summary = {
         "sent": sent_count,
         "failed": failed_count,
         "delivery_ids": delivery_ids,
     }
+    if idem_cache_key and idem_redis_client and sent_count > 0:
+        try:
+            idem_redis_client.set(
+                idem_cache_key,
+                json.dumps(result_summary),
+                ex=86400,
+            )
+        except Exception as redis_exc:
+            logger.warning(
+                "Failed to persist FCM idempotency marker: %s",
+                type(redis_exc).__name__,
+                extra=log_extra,
+            )
+    return result_summary
 
 
 def get_fcm_verification_config() -> dict[str, Any]:

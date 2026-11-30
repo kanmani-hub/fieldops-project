@@ -18,6 +18,17 @@ MAX_SMS_RETRIES = 3
 MAX_BULK_RECIPIENTS = 50
 SMS_RATE_LIMIT_MAX = 5
 SMS_DELIVERY_TTL_SECONDS = 86400
+TWILIO_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+TWILIO_PERMANENT_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 422})
+
+
+def is_transient_twilio_error(exc: BaseException) -> bool:
+    """Return True if Twilio exception or network timeout is safely retryable."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    if isinstance(exc, TwilioRestException):
+        return exc.status in TWILIO_TRANSIENT_STATUS_CODES
+    return False
 
 DEFAULT_TWILIO_SMS_VERIFICATION_CONFIG: dict[str, str] = {
     "status": "VERIFIED",
@@ -197,6 +208,8 @@ class TwilioSMSService:
         status_callback: str | None = None,
         tenant_id: str | None = None,
         correlation_id: str | None = None,
+        max_retries: int | None = None,
+        idempotency_key: str | None = None,
     ) -> SMSResult:
         if not body or not body.strip():
             raise ValueError("SMS body cannot be empty")
@@ -209,6 +222,32 @@ class TwilioSMSService:
         norm_tenant = str(tenant_id).strip() if tenant_id is not None else None
         if tenant_id is not None and not norm_tenant:
             raise ValueError("tenant_id must not be empty")
+        bounded_retries = max(1, min(int(max_retries or MAX_SMS_RETRIES), MAX_SMS_RETRIES))
+
+        # Idempotency guard against duplicate sends when idempotency_key is provided
+        idem_redis_key = None
+        if idempotency_key and str(idempotency_key).strip() and self.redis:
+            idem_redis_key = (
+                f"sms_idem:{norm_tenant or 'global'}:{str(idempotency_key).strip()}"
+            )
+            try:
+                cached = self.redis.get(idem_redis_key)
+                if cached:
+                    if isinstance(cached, bytes):
+                        cached = cached.decode("utf-8")
+                    prior = json.loads(cached)
+                    if isinstance(prior, dict) and prior.get("success"):
+                        return SMSResult(
+                            success=True,
+                            sid=prior.get("sid"),
+                            to_number=prior.get("to_number", formatted_number),
+                            status=prior.get("status", "queued"),
+                        )
+            except Exception as redis_exc:
+                logger.warning(
+                    "SMS idempotency cache read unavailable: %s",
+                    type(redis_exc).__name__,
+                )
 
         # Sender is required only when an actual Twilio SMS is being sent.
         if not self.dry_run and not self.test_mode:
@@ -287,6 +326,7 @@ class TwilioSMSService:
                 body=body,
                 from_number=sender,
                 to_number=formatted_number,
+                max_retries=bounded_retries,
                 status_callback=status_callback,
             )
 
@@ -320,6 +360,26 @@ class TwilioSMSService:
                 except Exception as redis_exc:
                     logger.warning(
                         "Failed to store SMS delivery status in Redis: %s",
+                        type(redis_exc).__name__,
+                    )
+
+            if idem_redis_key and self.redis:
+                try:
+                    self.redis.set(
+                        idem_redis_key,
+                        json.dumps(
+                            {
+                                "success": True,
+                                "sid": message.sid,
+                                "to_number": formatted_number,
+                                "status": message.status,
+                            }
+                        ),
+                        ex=SMS_DELIVERY_TTL_SECONDS,
+                    )
+                except Exception as redis_exc:
+                    logger.warning(
+                        "Failed to store SMS idempotency key in Redis: %s",
                         type(redis_exc).__name__,
                     )
 
@@ -474,7 +534,8 @@ class TwilioSMSService:
         max_retries: int = 3,
         status_callback: str | None = None,
     ):
-        for attempt in range(max_retries):
+        bounded_retries = max(1, min(int(max_retries or 1), MAX_SMS_RETRIES))
+        for attempt in range(bounded_retries):
             try:
                 request = {
                     "body": body,
@@ -485,12 +546,11 @@ class TwilioSMSService:
                     request["status_callback"] = status_callback
                 return self.client.messages.create(**request)
 
-            except (TwilioRestException, TimeoutError) as exc:
-                if isinstance(exc, TwilioRestException):
-                    if exc.status not in (429, 500, 502, 503, 504):
-                        raise
+            except (TwilioRestException, TimeoutError, ConnectionError, OSError) as exc:
+                if not is_transient_twilio_error(exc):
+                    raise
 
-                if attempt == max_retries - 1:
+                if attempt == bounded_retries - 1:
                     raise
 
                 time.sleep(2 ** attempt)

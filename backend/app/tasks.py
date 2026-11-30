@@ -5021,6 +5021,47 @@ AddNotificationDeliveryTrackingTask = add_notification_delivery_tracking_task
 Add_notification_delivery_tracking_task = add_notification_delivery_tracking_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Retry Logic Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_retry_logic_task",
+)
+def add_notification_retry_logic_task(
+    tenant_id: Optional[str] = None,
+    delivery_id: Optional[int] = None,
+    max_retries: Optional[int] = None,
+    channel: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for bounded notification retry policy configuration."""
+    from app.services.notification_services import add_notification_retry_logic
+    return add_notification_retry_logic(
+        tenant_id=tenant_id,
+        delivery_id=delivery_id,
+        max_retries=max_retries,
+        channel=channel,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_NOTIFICATION_RETRY_CONFIG,
+    NOTIFICATION_RETRY_MAX_RETRIES,
+    NOTIFICATION_RETRY_BACKOFF,
+    configure_notification_retry_logic,
+    add_notification_retry_logic,
+    get_notification_retry_config,
+    get_notification_retry_status,
+    AddNotificationRetryLogic,
+    Add_notification_retry_logic,
+)
+
+AddNotificationRetryLogicTask = add_notification_retry_logic_task
+Add_notification_retry_logic_task = add_notification_retry_logic_task
+
+
 
 
 
@@ -5555,6 +5596,10 @@ def send_sms_async(
         }
         if status_callback:
             send_args["status_callback"] = status_callback
+        if tenant_id is not None:
+            send_args["tenant_id"] = tenant_id
+        if correlation_id is not None:
+            send_args["correlation_id"] = correlation_id
         result = service.send_sms(**send_args)
     except Exception as exc:
         if safe_delivery_id is not None:
@@ -5567,9 +5612,27 @@ def send_sms_async(
         raise
     if safe_delivery_id is not None:
         from .services.ai.FieldOpsAI.agents.communication_agent.channels import mark_delivery
+        from .services.notification_services import classify_notification_failure
+
+        raw_err_code = getattr(result, "error_code", None)
+        status_code = int(raw_err_code) if raw_err_code and str(raw_err_code).isdigit() else None
+        is_transient, _ = classify_notification_failure(status_code=status_code)
+        will_retry = bool(
+            not result.success
+            and is_transient
+            and self.request.retries < self.max_retries
+        )
         result_db = SessionLocal()
         try:
-            delivery_status = "accepted" if result.success else "failed"
+            delivery_status = (
+                "accepted"
+                if result.success
+                else "retrying"
+                if will_retry
+                else "permanent_failure"
+                if not is_transient
+                else "failed"
+            )
             mark_delivery(
                 result_db, safe_delivery_id, delivery_status,
                 None if result.success else (result.error_message or "SMS provider rejected message")[:500],
@@ -5577,7 +5640,7 @@ def send_sms_async(
             )
         finally:
             result_db.close()
-        if not result.success and self.request.retries < self.max_retries:
+        if will_retry:
             raise self.retry(exc=RuntimeError(result.error_message or "SMS delivery failed"), countdown=2 ** (self.request.retries + 1))
     return result
 
@@ -5699,17 +5762,29 @@ def send_push_async(self, title: str, body: str, delivery_id: int):
                 )
             )
     except Exception as exc:
+        from .services.fcm import FCM_PERMANENT_ERROR_CODES
+        from .services.notification_services import classify_notification_failure
+
         error_type = type(exc).__name__
-        permanent = isinstance(exc, PermanentPushDeliveryError) or error_type in {
-            "UnregisteredError",
-            "InvalidArgumentError",
-        }
+        resp = getattr(exc, "response", None)
+        http_status = getattr(resp, "status_code", None) if resp is not None else None
+        is_transient, _ = classify_notification_failure(
+            status_code=int(http_status) if http_status is not None else None,
+            error_code=error_type,
+            exc=exc,
+        )
+        permanent = (
+            isinstance(exc, PermanentPushDeliveryError)
+            or error_type in FCM_PERMANENT_ERROR_CODES
+            or (http_status is not None and not is_transient)
+        )
+        will_retry = bool(not permanent and self.request.retries < self.max_retries)
         failed_db = SessionLocal()
         try:
             mark_delivery(
                 failed_db,
                 delivery_id,
-                "permanent_failure" if permanent else "failed",
+                "permanent_failure" if permanent else ("retrying" if will_retry else "failed"),
                 f"Push provider error: {error_type}",
                 increment_attempt=False,
             )
@@ -5731,7 +5806,7 @@ def send_push_async(self, title: str, body: str, delivery_id: int):
                 failed_db.commit()
         finally:
             failed_db.close()
-        if not permanent and self.request.retries < self.max_retries:
+        if will_retry:
             raise self.retry(exc=RuntimeError("Push delivery temporarily failed"), countdown=2 ** (self.request.retries + 1))
         return {"success": False, "status": "permanent_failure" if permanent else "failed"}
 

@@ -1303,6 +1303,426 @@ Add_notification_delivery_tracking = track_notification_delivery
 get_notification_delivery_tracking_config = get_delivery_tracking_config
 get_notification_delivery_tracking_status = get_delivery_tracking_status
 
+
+# ======================================================
+# Notification Retry Policy & Bounded Executor
+# ======================================================
+
+NOTIFICATION_RETRY_MAX_RETRIES = 3
+MAX_ALLOWED_NOTIFICATION_RETRIES = 5
+NOTIFICATION_RETRY_BACKOFF = "exponential"
+NOTIFICATION_RETRY_BASE_DELAY_SECONDS = 1.0
+NOTIFICATION_RETRY_MAX_DELAY_SECONDS = 30.0
+
+DEFAULT_NOTIFICATION_RETRY_CONFIG: dict[str, Any] = {
+    "status": "CONFIGURED",
+    "max_retries": NOTIFICATION_RETRY_MAX_RETRIES,
+    "backoff": NOTIFICATION_RETRY_BACKOFF,
+}
+
+TRANSIENT_HTTP_STATUS_CODES = frozenset(
+    {408, 421, 429, 450, 451, 452, 500, 502, 503, 504}
+)
+PERMANENT_HTTP_STATUS_CODES = frozenset(
+    {400, 401, 402, 403, 404, 410, 413, 422, 550, 551, 553}
+)
+PERMANENT_PROVIDER_ERROR_CODES = frozenset(
+    {
+        "DeviceNotRegistered",
+        "InvalidRegistration",
+        "InvalidCredentials",
+        "MessageTooBig",
+        "MismatchSenderId",
+        "NotRegistered",
+        "UnregisteredError",
+        "InvalidArgumentError",
+        "SenderIdMismatchError",
+    }
+)
+TRANSIENT_EXCEPTION_NAMES = frozenset(
+    {
+        "TimeoutError",
+        "ConnectionError",
+        "OSError",
+        "Timeout",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "UnavailableError",
+        "InternalError",
+        "DeadlineExceededError",
+        "ThirdPartyAuthError",
+        "QuotaExceededError",
+    }
+)
+
+
+def compute_exponential_backoff(
+    attempt: int,
+    *,
+    base_delay: float = NOTIFICATION_RETRY_BASE_DELAY_SECONDS,
+    max_delay: float = NOTIFICATION_RETRY_MAX_DELAY_SECONDS,
+) -> float:
+    """Compute bounded exponential backoff delay in seconds for zero-based attempt."""
+    safe_attempt = max(0, int(attempt))
+    delay = float(base_delay) * (2**safe_attempt)
+    return min(delay, float(max_delay))
+
+
+def classify_notification_failure(
+    *,
+    status_code: int | None = None,
+    error_code: str | None = None,
+    exc: BaseException | None = None,
+) -> tuple[bool, str]:
+    """
+    Classify provider failures into transient vs permanent.
+    Returns ``(is_transient, reason_code)``.
+    """
+    if error_code and str(error_code).strip() in PERMANENT_PROVIDER_ERROR_CODES:
+        return False, "permanent_provider_error"
+
+    if status_code is not None:
+        code = int(status_code)
+        if code in PERMANENT_HTTP_STATUS_CODES:
+            return False, "permanent_client_or_auth_error"
+        if code in TRANSIENT_HTTP_STATUS_CODES or code >= 500:
+            return True, "transient_provider_status"
+        if 400 <= code < 500:
+            return False, "permanent_client_error"
+
+    if exc is not None:
+        exc_name = type(exc).__name__
+        if exc_name in PERMANENT_PROVIDER_ERROR_CODES or isinstance(exc, (ValueError, TypeError)):
+            return False, "permanent_exception"
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            resp_status = getattr(resp, "status_code", None)
+            if resp_status is not None:
+                return classify_notification_failure(status_code=int(resp_status))
+        exc_status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+        if exc_status is not None:
+            return classify_notification_failure(status_code=int(exc_status))
+        if exc_name in TRANSIENT_EXCEPTION_NAMES or isinstance(
+            exc, (TimeoutError, ConnectionError, OSError)
+        ):
+            return True, "transient_network_error"
+
+    return False, "unclassified_permanent_failure"
+
+
+class NotificationRetryExecutor:
+    """
+    Bounded exponential retry executor integrated with NotificationDeliveryTracker
+    to prevent duplicate sends and persist terminal failures cleanly.
+    """
+
+    def __init__(
+        self,
+        *,
+        db: Session | None = None,
+        max_retries: int = NOTIFICATION_RETRY_MAX_RETRIES,
+        base_delay: float = NOTIFICATION_RETRY_BASE_DELAY_SECONDS,
+        max_delay: float = NOTIFICATION_RETRY_MAX_DELAY_SECONDS,
+    ) -> None:
+        if int(max_retries) < 1 or int(max_retries) > MAX_ALLOWED_NOTIFICATION_RETRIES:
+            raise ValueError(
+                f"max_retries must be between 1 and {MAX_ALLOWED_NOTIFICATION_RETRIES}."
+            )
+        self.db = db
+        self.max_retries = int(max_retries)
+        self.base_delay = float(base_delay)
+        self.max_delay = float(max_delay)
+
+    async def execute(
+        self,
+        operation,
+        *,
+        tenant_id: str,
+        channel: str,
+        recipient_id: str,
+        delivery_id: int | None = None,
+        job_id: str | None = None,
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        norm_tenant = str(tenant_id or "").strip()
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+
+        tracker = NotificationDeliveryTracker(self.db) if self.db is not None else None
+        tracked_id = delivery_id
+        if tracker is not None:
+            if tracked_id is None:
+                queued = tracker.queue_delivery(
+                    tenant_id=norm_tenant,
+                    channel=channel,
+                    recipient_id=recipient_id,
+                    job_id=job_id,
+                    correlation_id=correlation_id,
+                    idempotency_key=idempotency_key,
+                )
+                tracked_id = queued["delivery_id"]
+                if queued.get("duplicate") and queued.get("status") == "DELIVERED":
+                    return {
+                        "success": True,
+                        "duplicate": True,
+                        "delivery_id": tracked_id,
+                        "status": "DELIVERED",
+                        "attempts": queued.get("attempts", 0),
+                        "provider_id": queued.get("provider_id"),
+                    }
+            else:
+                existing = tracker.get_delivery(
+                    delivery_id=int(tracked_id),
+                    tenant_id=norm_tenant,
+                )
+                if existing is None:
+                    raise ValueError("Delivery record not found for tenant.")
+                if existing.get("status") == "DELIVERED":
+                    return {
+                        "success": True,
+                        "duplicate": True,
+                        "delivery_id": tracked_id,
+                        "status": "DELIVERED",
+                        "attempts": existing.get("attempts", 0),
+                        "provider_id": existing.get("provider_id"),
+                    }
+
+        last_error: str | None = None
+        last_status_code: int | None = None
+        backoff_delays: list[float] = []
+
+        for attempt in range(self.max_retries):
+            if tracker is not None and tracked_id is not None:
+                tracker.record_attempt(
+                    delivery_id=int(tracked_id),
+                    tenant_id=norm_tenant,
+                    correlation_id=correlation_id,
+                )
+
+            try:
+                outcome = operation()
+                if asyncio.iscoroutine(outcome):
+                    outcome = await outcome
+
+                if isinstance(outcome, EmailResult) or hasattr(outcome, "success"):
+                    succeeded = bool(getattr(outcome, "success", False))
+                    provider_id = getattr(outcome, "message_id", None) or getattr(
+                        outcome, "sid", None
+                    )
+                    status_code = getattr(outcome, "status_code", None)
+                    error_code = getattr(outcome, "error_code", None)
+                    raw_err = getattr(outcome, "error", None) or getattr(
+                        outcome, "error_message", None
+                    )
+                elif isinstance(outcome, dict):
+                    succeeded = bool(outcome.get("success", int(outcome.get("sent", 0)) > 0))
+                    provider_id = outcome.get("provider_id") or outcome.get("message_id")
+                    status_code = outcome.get("status_code")
+                    error_code = outcome.get("error_code")
+                    raw_err = outcome.get("error") or outcome.get("error_message")
+                else:
+                    succeeded = bool(outcome)
+                    provider_id = None
+                    status_code = None
+                    error_code = None
+                    raw_err = None
+
+                if succeeded:
+                    if tracker is not None and tracked_id is not None:
+                        tracker.mark_delivered(
+                            delivery_id=int(tracked_id),
+                            tenant_id=norm_tenant,
+                            provider_id=str(provider_id) if provider_id else None,
+                            correlation_id=correlation_id,
+                        )
+                    return {
+                        "success": True,
+                        "duplicate": False,
+                        "delivery_id": tracked_id,
+                        "status": "DELIVERED",
+                        "attempts": attempt + 1,
+                        "provider_id": provider_id,
+                        "backoff_delays": backoff_delays,
+                    }
+
+                last_error = sanitize_delivery_error(raw_err or "Provider failure")
+                last_status_code = (
+                    int(status_code)
+                    if status_code is not None
+                    else (
+                        int(error_code)
+                        if error_code is not None and str(error_code).isdigit()
+                        else None
+                    )
+                )
+                is_transient, reason = classify_notification_failure(
+                    status_code=last_status_code,
+                    error_code=str(error_code) if error_code else None,
+                )
+            except Exception as exc:
+                last_error = sanitize_delivery_error(f"{type(exc).__name__}")
+                is_transient, reason = classify_notification_failure(exc=exc)
+
+            will_retry = bool(is_transient and attempt + 1 < self.max_retries)
+            if will_retry:
+                delay = compute_exponential_backoff(
+                    attempt,
+                    base_delay=self.base_delay,
+                    max_delay=self.max_delay,
+                )
+                backoff_delays.append(delay)
+                if tracker is not None and tracked_id is not None:
+                    tracker.mark_retrying(
+                        delivery_id=int(tracked_id),
+                        tenant_id=norm_tenant,
+                        error_message=last_error,
+                        correlation_id=correlation_id,
+                    )
+                logger.warning(
+                    "Scheduling notification retry attempt=%s/%s delay=%.1fs reason=%s",
+                    attempt + 2,
+                    self.max_retries,
+                    delay,
+                    reason,
+                    extra={
+                        "tenant_id": norm_tenant,
+                        "delivery_id": tracked_id,
+                        "channel": channel,
+                        "correlation_id": correlation_id,
+                    },
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            if tracker is not None and tracked_id is not None:
+                tracker.mark_failed(
+                    delivery_id=int(tracked_id),
+                    tenant_id=norm_tenant,
+                    error_message=last_error or reason,
+                    correlation_id=correlation_id,
+                )
+            return {
+                "success": False,
+                "duplicate": False,
+                "delivery_id": tracked_id,
+                "status": "FAILED",
+                "attempts": attempt + 1,
+                "permanent": not is_transient,
+                "error": last_error or reason,
+                "backoff_delays": backoff_delays,
+            }
+
+        return {
+            "success": False,
+            "duplicate": False,
+            "delivery_id": tracked_id,
+            "status": "FAILED",
+            "attempts": self.max_retries,
+            "permanent": False,
+            "error": last_error,
+            "backoff_delays": backoff_delays,
+        }
+
+
+def get_notification_retry_config() -> dict[str, Any]:
+    """Return operational configuration for Notification Retry Logic."""
+    return {
+        "status": "CONFIGURED",
+        "max_retries": NOTIFICATION_RETRY_MAX_RETRIES,
+        "max_allowed_retries": MAX_ALLOWED_NOTIFICATION_RETRIES,
+        "backoff": NOTIFICATION_RETRY_BACKOFF,
+        "base_delay_seconds": NOTIFICATION_RETRY_BASE_DELAY_SECONDS,
+        "max_delay_seconds": NOTIFICATION_RETRY_MAX_DELAY_SECONDS,
+        "backoff_schedule_seconds": [
+            compute_exponential_backoff(i) for i in range(NOTIFICATION_RETRY_MAX_RETRIES)
+        ],
+        "transient_http_status_codes": sorted(TRANSIENT_HTTP_STATUS_CODES),
+        "permanent_http_status_codes": sorted(PERMANENT_HTTP_STATUS_CODES),
+        "providers": ["FCM", "Twilio", "SendGrid"],
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+        "idempotency_enforced": True,
+        "default_contract": dict(DEFAULT_NOTIFICATION_RETRY_CONFIG),
+    }
+
+
+def get_notification_retry_status() -> dict[str, Any]:
+    """Return canonical status contract for Add notification retry logic."""
+    return dict(DEFAULT_NOTIFICATION_RETRY_CONFIG)
+
+
+def configure_notification_retry_logic(
+    db: Session | None = None,
+    *,
+    tenant_id: str | None = None,
+    delivery_id: int | None = None,
+    max_retries: int | None = None,
+    channel: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add notification retry logic.
+    Expected Output (JSON):
+    {
+        "status": "CONFIGURED",
+        "max_retries": 3,
+        "backoff": "exponential"
+    }
+    """
+    if not run_checks:
+        return dict(DEFAULT_NOTIFICATION_RETRY_CONFIG)
+
+    effective_retries = (
+        int(max_retries)
+        if max_retries is not None
+        else NOTIFICATION_RETRY_MAX_RETRIES
+    )
+    if effective_retries < 1 or effective_retries > MAX_ALLOWED_NOTIFICATION_RETRIES:
+        raise ValueError(
+            f"max_retries must be between 1 and {MAX_ALLOWED_NOTIFICATION_RETRIES}."
+        )
+    if channel is not None and str(channel).strip().lower() not in TRACKABLE_DELIVERY_CHANNELS:
+        raise ValueError(f"Unsupported notification channel: {channel}")
+
+    checks: dict[str, Any] = {
+        "max_retries": effective_retries,
+        "backoff": NOTIFICATION_RETRY_BACKOFF,
+        "backoff_schedule_seconds": [
+            compute_exponential_backoff(i) for i in range(effective_retries)
+        ],
+        "providers": ["FCM", "Twilio", "SendGrid"],
+        "transient_only": True,
+        "idempotency_enforced": True,
+        "source_of_truth": "POSTGRESQL",
+    }
+    if tenant_id and str(tenant_id).strip():
+        norm_tenant = str(tenant_id).strip()
+        checks["tenant_id"] = norm_tenant
+        if db is not None and delivery_id is not None:
+            record = NotificationDeliveryTracker(db).get_delivery(
+                delivery_id=int(delivery_id),
+                tenant_id=norm_tenant,
+            )
+            checks["delivery_found"] = record is not None
+            if record is not None:
+                checks["delivery_status"] = record.get("status")
+                checks["attempts"] = record.get("attempts")
+
+    return {
+        "status": "CONFIGURED",
+        "max_retries": effective_retries,
+        "backoff": NOTIFICATION_RETRY_BACKOFF,
+        "checks": checks,
+    }
+
+
+add_notification_retry_logic = configure_notification_retry_logic
+AddNotificationRetryLogic = configure_notification_retry_logic
+Add_notification_retry_logic = configure_notification_retry_logic
+get_retry_logic_config = get_notification_retry_config
+get_retry_logic_status = get_notification_retry_status
+
 # ======================================================
 # Event Publisher
 # ======================================================

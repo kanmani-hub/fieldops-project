@@ -84,8 +84,11 @@ from app.services.sms.twilio_service import (
 )
 from app.services.notification_services import (
     NotificationDeliveryTracker,
+    add_notification_retry_logic,
     get_delivery_tracking_config,
     get_delivery_tracking_status,
+    get_notification_retry_config,
+    get_notification_retry_status,
     get_sendgrid_email_verification_config,
     get_sendgrid_email_verification_status,
     track_notification_delivery,
@@ -1515,6 +1518,52 @@ def post_track_notification_delivery_endpoint(
             recipient_id=body.get("recipient_id"),
             channel=body.get("channel"),
             status=body.get("status"),
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ==========================================================
+# Notification Retry Logic Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/retry/status")
+def get_notification_retry_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status contract for Add notification retry logic."""
+    _ = authorization
+    return get_notification_retry_status()
+
+
+@router.get("/notifications/retry/config")
+def get_notification_retry_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return operational notification retry policy configuration."""
+    _ = authorization
+    return get_notification_retry_config()
+
+
+@router.post("/notifications/retry/verify")
+def post_verify_notification_retry_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Verify bounded notification retry configuration and delivery state safely."""
+    _ = authorization
+    body = payload or {}
+    try:
+        return add_notification_retry_logic(
+            db=db,
+            tenant_id=x_tenant_id or body.get("tenant_id"),
+            delivery_id=body.get("delivery_id"),
+            max_retries=body.get("max_retries"),
+            channel=body.get("channel"),
             run_checks=True,
         )
     except ValueError as exc:
