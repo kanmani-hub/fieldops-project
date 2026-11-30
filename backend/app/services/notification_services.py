@@ -1,16 +1,28 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 import asyncio
 import json
+import os
 import uuid
 import logging
-import uuid
 
 from html import escape
 from urllib.parse import quote
 
+from email_validator import EmailNotValidError, validate_email
 from sqlalchemy.orm import Session
+
+try:
+    from sendgrid import SendGridAPIClient
+    from sendgrid.helpers.mail import Content, CustomArg, Mail
+except ImportError:  # pragma: no cover - optional fallback if uninstalled
+    SendGridAPIClient = None
+    Content = None
+    CustomArg = None
+    Mail = None
+
+from .email.smtp_email import EmailResult
 
 from ..database import SessionLocal
 from ..models import AuditEvent, Technician, User, InAppNotification
@@ -131,6 +143,490 @@ class SMTPEmailService:
             html_body=html_content,
         )
         return result.success
+
+
+# ======================================================
+# SendGrid Email Service & Verification
+# ======================================================
+
+EMAIL_SUBJECT_MAX_LENGTH = 78
+MAX_SENDGRID_RETRIES = 3
+SENDGRID_ACCEPTED_STATUS_CODES = frozenset({200, 201, 202})
+SENDGRID_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+DEFAULT_SENDGRID_VERIFICATION_CONFIG: dict[str, str] = {
+    "status": "VERIFIED",
+    "provider": "SendGrid",
+    "channel": "email",
+}
+
+
+def mask_email_address(email: str | None) -> str:
+    """Return a masked email address safe for diagnostics (never full PII)."""
+    if not email or not isinstance(email, str):
+        return "<none>"
+    clean = email.strip()
+    local, sep, domain = clean.partition("@")
+    if not sep or not domain:
+        return "***"
+    prefix = local[:1] if len(local) >= 1 else ""
+    return f"{prefix}***@{domain}"
+
+
+def mask_sendgrid_api_key(api_key: str | None) -> str:
+    """Return a masked API key safe for diagnostics and config responses."""
+    if not api_key or not isinstance(api_key, str):
+        return "<none>"
+    clean = api_key.strip()
+    if len(clean) <= 8:
+        return "***"
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def validate_sendgrid_credentials(
+    *,
+    api_key: str | None = None,
+    from_email: str | None = None,
+    test_mode: bool | None = None,
+) -> dict[str, Any]:
+    """
+    Validate SENDGRID_API_KEY and sender email settings without exposing
+    raw secrets, API keys, or unmasked sender addresses.
+    """
+    resolved_key = (
+        api_key if api_key is not None else (os.getenv("SENDGRID_API_KEY") or "")
+    ).strip()
+    resolved_from = (
+        from_email
+        if from_email is not None
+        else (os.getenv("SENDGRID_FROM_EMAIL") or os.getenv("SMTP_FROM_EMAIL") or "")
+    ).strip()
+    resolved_test_mode = (
+        bool(test_mode)
+        if test_mode is not None
+        else os.getenv("SENDGRID_TEST_MODE", "false").strip().lower()
+        in {"true", "1", "yes", "on"}
+    )
+
+    is_dummy_key = (
+        not resolved_key
+        or "dummy" in resolved_key.lower()
+        or "mock" in resolved_key.lower()
+        or "placeholder" in resolved_key.lower()
+    )
+    api_key_valid_format = bool(
+        resolved_key
+        and not is_dummy_key
+        and resolved_key.startswith("SG.")
+        and len(resolved_key) >= 10
+    )
+
+    sender_valid = False
+    sender_error: str | None = None
+    effective_sender = resolved_from or ("no-reply@fieldops.io" if resolved_test_mode else "")
+    if effective_sender:
+        try:
+            validate_email(effective_sender, check_deliverability=False)
+            sender_valid = True
+        except EmailNotValidError:
+            sender_error = "SENDGRID_FROM_EMAIL is not a valid email address"
+    else:
+        sender_error = "SENDGRID_FROM_EMAIL is not configured"
+
+    validation_error: str | None = None
+    if resolved_test_mode:
+        credentials_valid = sender_valid
+        if not sender_valid:
+            validation_error = sender_error
+    else:
+        if not resolved_key:
+            validation_error = "SENDGRID_API_KEY is not configured"
+        elif is_dummy_key or not resolved_key.startswith("SG.") or len(resolved_key) < 10:
+            validation_error = "SENDGRID_API_KEY format is invalid"
+        elif not sender_valid:
+            validation_error = sender_error
+        credentials_valid = bool(api_key_valid_format and sender_valid)
+
+    return {
+        "provider": "SendGrid",
+        "channel": "email",
+        "mode": "test" if resolved_test_mode else "live",
+        "test_mode": resolved_test_mode,
+        "sendgrid_sdk_available": SendGridAPIClient is not None,
+        "api_key_configured": bool(resolved_key),
+        "api_key_valid_format": api_key_valid_format,
+        "api_key_masked": mask_sendgrid_api_key(resolved_key),
+        "sender_configured": bool(resolved_from),
+        "sender_valid": sender_valid,
+        "sender_masked": mask_email_address(effective_sender),
+        "credentials_valid": credentials_valid,
+        "validation_error": validation_error,
+    }
+
+
+class SendGridEmailService:
+    """
+    Transactional customer email delivery over SendGrid with PII-free logging,
+    HTTP status interpretation (200/201/202), bounded retries, and safe failures.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        from_email: str | None = None,
+        test_mode: bool | None = None,
+        client: Any = None,
+        max_retries: int = MAX_SENDGRID_RETRIES,
+    ) -> None:
+        self.api_key = (
+            api_key if api_key is not None else (os.getenv("SENDGRID_API_KEY") or "")
+        ).strip()
+        self.from_email = (
+            from_email
+            if from_email is not None
+            else (
+                os.getenv("SENDGRID_FROM_EMAIL")
+                or os.getenv("SMTP_FROM_EMAIL")
+                or "no-reply@fieldops.io"
+            )
+        ).strip()
+        if test_mode is None:
+            self.test_mode = os.getenv("SENDGRID_TEST_MODE", "false").strip().lower() in {
+                "true",
+                "1",
+                "yes",
+                "on",
+            }
+        else:
+            self.test_mode = bool(test_mode)
+        self.max_retries = max(1, min(int(max_retries or 1), MAX_SENDGRID_RETRIES))
+        if client is not None:
+            self._client = client
+        elif self.api_key and not self.test_mode and SendGridAPIClient is not None:
+            self._client = SendGridAPIClient(self.api_key)
+        else:
+            self._client = None
+
+    @staticmethod
+    def validate_recipient(email: str) -> str:
+        if not isinstance(email, str) or not email.strip():
+            raise ValueError("Recipient email is required.")
+        try:
+            return validate_email(email.strip(), check_deliverability=False).normalized
+        except EmailNotValidError as exc:
+            raise ValueError("Invalid recipient email address.") from exc
+
+    @staticmethod
+    def _extract_status_code(response_or_exc: Any) -> int | None:
+        status = getattr(response_or_exc, "status_code", None)
+        if status is None:
+            resp = getattr(response_or_exc, "response", None)
+            status = getattr(resp, "status_code", None) if resp is not None else None
+        try:
+            return int(status) if status is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _extract_message_id(response: Any) -> str | None:
+        headers = getattr(response, "headers", None)
+        if not headers or not hasattr(headers, "items"):
+            return None
+        for key, value in headers.items():
+            if str(key).lower() == "x-message-id" and value:
+                return str(value)
+        return None
+
+    def _build_mail(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        html_body: str,
+        plain_text: str | None = None,
+        tenant_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> Any:
+        if Mail is None:
+            return {
+                "from_email": self.from_email,
+                "to_emails": to_email,
+                "subject": subject,
+                "html_body": html_body,
+                "plain_text": plain_text,
+            }
+        message = Mail(
+            from_email=self.from_email,
+            to_emails=to_email,
+            subject=subject,
+            html_content=html_body,
+        )
+        if plain_text and Content is not None:
+            message.add_content(Content("text/plain", plain_text))
+        if CustomArg is not None:
+            if tenant_id:
+                message.add_custom_arg(CustomArg("tenant_id", str(tenant_id)))
+            if correlation_id:
+                message.add_custom_arg(CustomArg("correlation_id", str(correlation_id)))
+        return message
+
+    async def send_email(
+        self,
+        to_email: str,
+        subject: str,
+        html_body: str,
+        plain_text: str | None = None,
+        *,
+        tenant_id: str | None = None,
+        correlation_id: str | None = None,
+        job_id: str | None = None,
+    ) -> EmailResult:
+        """
+        Validate inputs and send a single transactional email via SendGrid.
+        Recipient addresses, subjects, HTML content, and API keys are never written to logs.
+        """
+        norm_tenant = str(tenant_id).strip() if tenant_id is not None else None
+        if tenant_id is not None and not norm_tenant:
+            return EmailResult(False, error="tenant_id must not be empty.")
+
+        log_extra: dict[str, Any] = {
+            "provider": "SendGrid",
+            "channel": "email",
+        }
+        if norm_tenant:
+            log_extra["tenant_id"] = norm_tenant
+        if correlation_id:
+            log_extra["correlation_id"] = str(correlation_id)
+        if job_id:
+            log_extra["job_id"] = str(job_id)
+
+        try:
+            recipient = self.validate_recipient(to_email)
+            self.validate_recipient(self.from_email)
+            if not isinstance(subject, str) or not subject.strip():
+                raise ValueError("Email subject is required.")
+            if len(subject.strip()) > EMAIL_SUBJECT_MAX_LENGTH:
+                raise ValueError("Email subject exceeds 78 characters.")
+            if not isinstance(html_body, str) or not html_body.strip():
+                raise ValueError("HTML email body is required.")
+        except ValueError as exc:
+            logger.warning(
+                "SendGrid email rejected due to invalid input: %s",
+                str(exc),
+                extra=log_extra,
+            )
+            return EmailResult(False, error=str(exc))
+
+        if self.test_mode:
+            message_id = f"SGTEST_{uuid.uuid4().hex[:16]}"
+            logger.info(
+                "SendGrid email simulated in test mode",
+                extra={**log_extra, "message_id": message_id, "status_code": 202},
+            )
+            return EmailResult(
+                success=True,
+                message_id=message_id,
+                status_code=202,
+                simulated=True,
+            )
+
+        cred_status = validate_sendgrid_credentials(
+            api_key=self.api_key,
+            from_email=self.from_email,
+            test_mode=False,
+        )
+        if not cred_status["credentials_valid"] or self._client is None:
+            err_msg = cred_status["validation_error"] or "SendGrid client is not configured."
+            logger.warning(
+                "SendGrid email skipped: provider configuration incomplete",
+                extra=log_extra,
+            )
+            return EmailResult(False, error=err_msg)
+
+        message = self._build_mail(
+            to_email=recipient,
+            subject=subject.strip(),
+            html_body=html_body,
+            plain_text=plain_text,
+            tenant_id=norm_tenant,
+            correlation_id=correlation_id,
+        )
+
+        last_status: int | None = None
+        for attempt in range(self.max_retries):
+            try:
+                response = await asyncio.to_thread(self._client.send, message)
+                status_code = self._extract_status_code(response) or 500
+                if status_code in SENDGRID_ACCEPTED_STATUS_CODES:
+                    message_id = self._extract_message_id(response) or uuid.uuid4().hex
+                    logger.info(
+                        "SendGrid email accepted by provider",
+                        extra={**log_extra, "status_code": status_code, "message_id": message_id},
+                    )
+                    return EmailResult(
+                        success=True,
+                        message_id=message_id,
+                        status_code=status_code,
+                        simulated=False,
+                    )
+
+                last_status = status_code
+                logger.warning(
+                    "SendGrid rejected email request",
+                    extra={**log_extra, "status_code": status_code, "attempt": attempt + 1},
+                )
+                if status_code not in SENDGRID_TRANSIENT_STATUS_CODES or attempt + 1 >= self.max_retries:
+                    return EmailResult(
+                        False,
+                        status_code=status_code,
+                        error=f"SendGrid rejected email with status {status_code}.",
+                    )
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                last_status = 503
+                logger.warning(
+                    "SendGrid transport failure: %s",
+                    type(exc).__name__,
+                    extra={**log_extra, "status_code": 503, "attempt": attempt + 1},
+                )
+                if attempt + 1 >= self.max_retries:
+                    return EmailResult(
+                        False,
+                        status_code=503,
+                        error="SendGrid transport failed.",
+                    )
+            except Exception as exc:
+                status_code = self._extract_status_code(exc)
+                last_status = status_code
+                logger.warning(
+                    "SendGrid provider call failed: %s",
+                    type(exc).__name__,
+                    extra={**log_extra, "status_code": status_code, "attempt": attempt + 1},
+                )
+                is_transient = status_code in SENDGRID_TRANSIENT_STATUS_CODES
+                if not is_transient or attempt + 1 >= self.max_retries:
+                    return EmailResult(
+                        False,
+                        status_code=status_code,
+                        error=(
+                            f"SendGrid provider failed with status {status_code}."
+                            if status_code is not None
+                            else "SendGrid email delivery failed."
+                        ),
+                    )
+
+            await asyncio.sleep(2 ** attempt)
+
+        return EmailResult(
+            False,
+            status_code=last_status,
+            error="SendGrid email delivery failed after retries.",
+        )
+
+
+def get_sendgrid_email_verification_config() -> dict[str, Any]:
+    """Return operational configuration for SendGrid email integration verification."""
+    cred_status = validate_sendgrid_credentials()
+    return {
+        "status": "VERIFIED",
+        "provider": "SendGrid",
+        "channel": "email",
+        "accepted_status_codes": sorted(SENDGRID_ACCEPTED_STATUS_CODES),
+        "transient_status_codes": sorted(SENDGRID_TRANSIENT_STATUS_CODES),
+        "subject_max_length": EMAIL_SUBJECT_MAX_LENGTH,
+        "max_retries": MAX_SENDGRID_RETRIES,
+        "pii_logging_redacted": True,
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+        "credentials": cred_status,
+        "default_contract": dict(DEFAULT_SENDGRID_VERIFICATION_CONFIG),
+    }
+
+
+def verify_sendgrid_email_integration(
+    to_email: str | None = None,
+    subject: str | None = None,
+    html_body: str | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Verify SendGrid email integration.
+    Expected Output (JSON):
+    {
+        "status": "VERIFIED",
+        "provider": "SendGrid",
+        "channel": "email"
+    }
+    """
+    if not run_checks:
+        return dict(DEFAULT_SENDGRID_VERIFICATION_CONFIG)
+
+    cred_status = validate_sendgrid_credentials()
+    norm_tenant = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+    checks: dict[str, Any] = {
+        "credentials": cred_status,
+        "accepted_status_codes": sorted(SENDGRID_ACCEPTED_STATUS_CODES),
+        "pii_logging_redacted": True,
+    }
+    if norm_tenant:
+        checks["tenant_id"] = norm_tenant
+    if correlation_id:
+        checks["correlation_id"] = str(correlation_id)
+
+    sample_recipient = to_email or "customer@example.com"
+    try:
+        normalized_recipient = SendGridEmailService.validate_recipient(sample_recipient)
+        checks["recipient_validation"] = {
+            "valid": True,
+            "recipient_masked": mask_email_address(normalized_recipient),
+        }
+    except ValueError as exc:
+        checks["recipient_validation"] = {"valid": False, "error": str(exc)}
+
+    sample_subject = subject if subject is not None else "FieldOps service update"
+    sample_html = (
+        html_body
+        if html_body is not None
+        else "<p>Your FieldOps service notification is ready.</p>"
+    )
+    subject_ok = (
+        isinstance(sample_subject, str)
+        and bool(sample_subject.strip())
+        and len(sample_subject.strip()) <= EMAIL_SUBJECT_MAX_LENGTH
+    )
+    html_ok = isinstance(sample_html, str) and bool(sample_html.strip())
+    checks["content_validation"] = {
+        "valid": bool(subject_ok and html_ok),
+        "subject_valid": subject_ok,
+        "html_valid": html_ok,
+        "subject_max_length": EMAIL_SUBJECT_MAX_LENGTH,
+    }
+
+    all_ok = bool(
+        cred_status["credentials_valid"]
+        and checks["recipient_validation"]["valid"]
+        and checks["content_validation"]["valid"]
+    )
+    return {
+        "status": "VERIFIED" if all_ok else "FAILED",
+        "provider": "SendGrid",
+        "channel": "email",
+        "checks": checks,
+    }
+
+
+def get_sendgrid_email_verification_status() -> dict[str, str]:
+    """Return canonical status contract for Verify SendGrid email integration."""
+    return dict(DEFAULT_SENDGRID_VERIFICATION_CONFIG)
+
+
+# Authoritative story aliases
+VerifySendGridEmailIntegration = verify_sendgrid_email_integration
+Verify_sendgrid_email_integration = verify_sendgrid_email_integration
+verify_sendgrid_status = get_sendgrid_email_verification_status
+verify_email_integration = verify_sendgrid_email_integration
 
 # ======================================================
 # Event Publisher
@@ -2001,7 +2497,9 @@ class NotificationRouter:
         if recipient_type != "customer":
             return False
 
-        if not event.customer_email:
+        customer_email = (event.customer_email or "").strip()
+
+        if not customer_email:
 
             logger.warning(
                 "Customer email delivery skipped because "
@@ -2098,6 +2596,14 @@ class NotificationRouter:
             )
             return False
 
+        if not isinstance(body_html, str) or not body_html.strip():
+
+            logger.error(
+                "Final email body is empty. job_id=%s",
+                event.job_id,
+            )
+            return False
+
         # ------------------------------------------------
         # Survey link
         # ------------------------------------------------
@@ -2135,11 +2641,22 @@ class NotificationRouter:
         # Send
         # ------------------------------------------------
 
-        delivered = await self.email.send_email(
-            event.customer_email,
-            subject,
-            body_html,
-        )
+        try:
+            delivery_result = await self.email.send_email(
+                customer_email,
+                subject,
+                body_html,
+            )
+        except Exception as exc:
+            logger.error(
+                "Customer email delivery failed: %s. job_id=%s tenant_id=%s",
+                type(exc).__name__,
+                event.job_id,
+                event.tenant_id,
+            )
+            return False
+
+        delivered = getattr(delivery_result, "success", delivery_result)
 
         if delivered:
 

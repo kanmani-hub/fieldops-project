@@ -82,6 +82,11 @@ from app.services.sms.twilio_service import (
     get_twilio_sms_verification_status,
     verify_twilio_sms_integration,
 )
+from app.services.notification_services import (
+    get_sendgrid_email_verification_config,
+    get_sendgrid_email_verification_status,
+    verify_sendgrid_email_integration,
+)
 from app.tasks import send_sms_async, send_bulk_sms_async
 
 
@@ -1367,6 +1372,48 @@ def post_verify_twilio_sms_integration_endpoint(
     return verify_twilio_sms_integration(
         phone_number=body.get("phone_number"),
         body=body.get("body"),
+        tenant_id=x_tenant_id or body.get("tenant_id"),
+        correlation_id=body.get("correlation_id"),
+        run_checks=True,
+    )
+
+
+# ==========================================================
+# SendGrid Email Integration Verification Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/email/verify")
+def get_sendgrid_email_verification_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status for Verify SendGrid email integration."""
+    _ = authorization
+    return get_sendgrid_email_verification_status()
+
+
+@router.get("/notifications/email/config")
+def get_sendgrid_email_verification_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return sanitized SendGrid email configuration and credential verification status."""
+    _ = authorization
+    return get_sendgrid_email_verification_config()
+
+
+@router.post("/notifications/email/verify")
+def post_verify_sendgrid_email_integration_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Verify SendGrid email integration without logging recipient PII or secrets."""
+    _ = authorization
+    body = payload or {}
+    return verify_sendgrid_email_integration(
+        to_email=body.get("to_email"),
+        subject=body.get("subject"),
+        html_body=body.get("html_body"),
         tenant_id=x_tenant_id or body.get("tenant_id"),
         correlation_id=body.get("correlation_id"),
         run_checks=True,

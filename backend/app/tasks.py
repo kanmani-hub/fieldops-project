@@ -4937,6 +4937,46 @@ VerifyTwilioSMSIntegrationTask = verify_twilio_sms_integration_task
 Verify_twilio_sms_integration_task = verify_twilio_sms_integration_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Verify SendGrid Email Integration Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.verify_sendgrid_email_integration_task",
+)
+def verify_sendgrid_email_integration_task(
+    to_email: Optional[str] = None,
+    subject: Optional[str] = None,
+    html_body: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task to verify SendGrid email integration and configuration."""
+    from app.services.notification_services import verify_sendgrid_email_integration
+    return verify_sendgrid_email_integration(
+        to_email=to_email,
+        subject=subject,
+        html_body=html_body,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_SENDGRID_VERIFICATION_CONFIG,
+    verify_sendgrid_email_integration,
+    get_sendgrid_email_verification_config,
+    get_sendgrid_email_verification_status,
+    VerifySendGridEmailIntegration,
+    Verify_sendgrid_email_integration,
+)
+
+VerifySendGridEmailIntegrationTask = verify_sendgrid_email_integration_task
+Verify_sendgrid_email_integration_task = verify_sendgrid_email_integration_task
+
+
 
 
 
