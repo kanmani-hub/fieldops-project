@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -31,6 +32,7 @@ from ..models import (
     InAppNotification,
     NotificationChannelDelivery,
     NotificationDelivery,
+    NotificationTemplate,
     SMSDelivery,
     Technician,
     User,
@@ -76,8 +78,24 @@ from .ai.integrations.communication_integration import (
 )
 
 from .ai.FieldOpsAI.services.communication_configuration_service import (
+    CHANNEL_TEMPLATE_CONSTRAINTS,
     CommunicationConfigurationService,
+    DEFAULT_NOTIFICATION_TEMPLATE_CONFIG,
+    SUPPORTED_NOTIFICATION_TEMPLATE_VARIABLES,
+    VALIDATED_NOTIFICATION_TEMPLATE_SPECS,
+    get_notification_template_catalog,
+    normalize_template_channel,
+    resolve_template_specification,
+    validate_rendered_content_constraints,
+    validate_template_variables,
+    _SECRET_VALUE_LEAK_RE as _TEMPLATE_SECRET_LEAK_RE,
+    _UNRENDERED_PLACEHOLDER_RE as _TEMPLATE_UNRENDERED_RE,
 )
+from .ai.FieldOpsAI.services.prompt_variable_injector import (
+    PromptVariableInjector,
+    PromptVariableInjectionError,
+)
+from .ai.FieldOpsAI.schemas.prompt_variable import PromptVariableDefinition
 from .ai.FieldOpsAI.repositories.communication_configuration_repository import (
     CommunicationConfigurationRepository,
 )
@@ -2902,6 +2920,568 @@ HandleProviderFailures = handle_provider_failures
 Handle_provider_failures = handle_provider_failures
 handle_notification_provider_failure = handle_provider_failures
 
+
+# ======================================================
+# Reusable Validated Notification Templates
+# ======================================================
+
+_TEMPLATE_INJECTOR = PromptVariableInjector()
+
+DEFAULT_VALIDATED_TEMPLATE_CONTENT: dict[str, dict[str, dict[str, str]]] = {
+    "customer.job_created": {
+        "sms": {
+            "body": "Hello {{customer_name}}, your job '{{job_title}}' has been created.",
+            "format": "text",
+        },
+        "email": {
+            "title": "Job Created",
+            "body": "<h2>Job Created</h2><p>Hello {{customer_name}}, your service request <strong>{{job_title}}</strong> has been created.</p>",
+            "format": "html",
+        },
+        "in_app": {
+            "title": "Job Created",
+            "body": "Your job '{{job_title}}' has been created.",
+            "format": "text",
+        },
+    },
+    "customer.job_assigned": {
+        "sms": {
+            "body": "Hello {{customer_name}}, {{technician_name}} is assigned to {{job_title}}. ETA: {{eta}}.",
+            "format": "text",
+        },
+        "email": {
+            "title": "Job Assigned",
+            "body": "<h2>Job Assigned</h2><p>Hello {{customer_name}}, <strong>{{technician_name}}</strong> is assigned to {{job_title}}. ETA: {{eta}}.</p>",
+            "format": "html",
+        },
+        "push": {
+            "title": "Job Assigned",
+            "body": "{{technician_name}} assigned. ETA {{eta}}.",
+            "format": "text",
+        },
+        "in_app": {
+            "title": "Job Assigned",
+            "body": "Your job '{{job_title}}' has been assigned to {{technician_name}}.",
+            "format": "text",
+        },
+    },
+    "customer.technician_en_route": {
+        "sms": {
+            "body": "Hello {{customer_name}}, {{technician_name}} is on the way. ETA: {{eta}}.",
+            "format": "text",
+        },
+        "email": {
+            "title": "Technician En Route",
+            "body": "<h2>Technician En Route</h2><p>Hello {{customer_name}}, {{technician_name}} is on the way. ETA: {{eta}}.</p>",
+            "format": "html",
+        },
+        "push": {
+            "title": "Technician En Route",
+            "body": "{{technician_name}} is on the way.",
+            "format": "text",
+        },
+        "in_app": {
+            "title": "Technician En Route",
+            "body": "{{technician_name}} is en route to your location.",
+            "format": "text",
+        },
+    },
+    "customer.technician_on_site": {
+        "sms": {
+            "body": "Hello {{customer_name}}, {{technician_name}} has arrived for {{job_title}}.",
+            "format": "text",
+        },
+        "email": {
+            "title": "Technician Arrived",
+            "body": "<h2>Technician Arrived</h2><p>Hello {{customer_name}}, {{technician_name}} has arrived for {{job_title}}.</p>",
+            "format": "html",
+        },
+        "push": {
+            "title": "Technician Arrived",
+            "body": "{{technician_name}} has arrived.",
+            "format": "text",
+        },
+        "in_app": {
+            "title": "Technician Arrived",
+            "body": "{{technician_name}} has arrived for {{job_title}}.",
+            "format": "text",
+        },
+    },
+    "customer.job_completed": {
+        "sms": {
+            "body": "Hello {{customer_name}}, {{job_title}} has been completed. Thank you!",
+            "format": "text",
+        },
+        "email": {
+            "title": "Job Completed",
+            "body": "<h2>Job Completed</h2><p>Hello {{customer_name}}, your service request <strong>{{job_title}}</strong> is complete.</p>",
+            "format": "html",
+        },
+        "push": {
+            "title": "Job Completed",
+            "body": "{{job_title}} completed successfully.",
+            "format": "text",
+        },
+        "in_app": {
+            "title": "Job Completed",
+            "body": "{{job_title}} has been completed.",
+            "format": "text",
+        },
+    },
+    "customer.job_cancelled": {
+        "sms": {
+            "body": "Hello {{customer_name}}, your {{job_title}} has been cancelled.",
+            "format": "text",
+        },
+        "email": {
+            "title": "Job Cancelled",
+            "body": "<h2>Job Cancelled</h2><p>Hello {{customer_name}}, your service request {{job_title}} has been cancelled.</p>",
+            "format": "html",
+        },
+        "push": {
+            "title": "Job Cancelled",
+            "body": "{{job_title}} cancelled.",
+            "format": "text",
+        },
+        "in_app": {
+            "title": "Job Cancelled",
+            "body": "Your job '{{job_title}}' has been cancelled.",
+            "format": "text",
+        },
+    },
+    "technician.job_assigned": {
+        "push": {
+            "title": "New Job Assigned",
+            "body": "Assigned {{job_title}} at {{job_location}}.",
+            "format": "text",
+        },
+        "sms": {
+            "body": "FieldOps {{technician_name}}: Assigned {{job_title}} at {{job_location}}.",
+            "format": "text",
+        },
+        "email": {
+            "title": "New Job Assigned",
+            "body": "<h2>New Job Assigned</h2><p>Hello {{technician_name}}, you are assigned to <strong>{{job_title}}</strong> at {{job_location}}.</p>",
+            "format": "html",
+        },
+        "in_app": {
+            "title": "New Job Assigned",
+            "body": "You have been assigned to {{job_title}} at {{job_location}}.",
+            "format": "text",
+        },
+    },
+    "technician.job_en_route": {
+        "push": {
+            "title": "Job En Route",
+            "body": "En route for {{job_title}} at {{job_location}}.",
+            "format": "text",
+        },
+        "sms": {
+            "body": "FieldOps {{technician_name}}: En route to {{job_title}} at {{job_location}}.",
+            "format": "text",
+        },
+        "in_app": {
+            "title": "Job En Route",
+            "body": "En route status active for {{job_title}} at {{job_location}}.",
+            "format": "text",
+        },
+    },
+    "technician.job_on_site": {
+        "push": {
+            "title": "Arrived On Site",
+            "body": "Checked in on site for {{job_title}}.",
+            "format": "text",
+        },
+        "in_app": {
+            "title": "Arrived On Site",
+            "body": "Marked on site for {{job_title}}.",
+            "format": "text",
+        },
+    },
+    "technician.job_completed": {
+        "push": {
+            "title": "Job Completed",
+            "body": "{{job_title}} marked completed.",
+            "format": "text",
+        },
+        "email": {
+            "title": "Job Completed",
+            "body": "<p>Hello {{technician_name}}, {{job_title}} has been closed as completed.</p>",
+            "format": "html",
+        },
+        "in_app": {
+            "title": "Job Completed",
+            "body": "{{job_title}} marked completed.",
+            "format": "text",
+        },
+    },
+    "technician.job_cancelled": {
+        "push": {
+            "title": "Job Cancelled",
+            "body": "{{job_title}} has been cancelled.",
+            "format": "text",
+        },
+        "sms": {
+            "body": "FieldOps {{technician_name}}: {{job_title}} has been cancelled.",
+            "format": "text",
+        },
+        "email": {
+            "title": "Job Cancelled",
+            "body": "<p>Hello {{technician_name}}, {{job_title}} has been cancelled.</p>",
+            "format": "html",
+        },
+        "in_app": {
+            "title": "Job Cancelled",
+            "body": "{{job_title}} has been cancelled.",
+            "format": "text",
+        },
+    },
+}
+
+
+class ValidatedNotificationTemplateService:
+    """
+    Reusable validated notification template resolver, renderer, and guardrail
+    validator for customer and technician notifications.
+    """
+
+    def __init__(
+        self,
+        db: Session | None = None,
+        *,
+        config_service: CommunicationConfigurationService | None = None,
+    ) -> None:
+        self.db = db
+        self.config_service = config_service
+
+    def _lookup_db_template(
+        self,
+        *,
+        tenant_id: str,
+        template_id: str,
+        notification_type: str,
+        channel: str,
+        locale: str,
+    ) -> tuple[NotificationTemplate | None, str]:
+        if self.db is None:
+            return None, "builtin_validated"
+
+        clean_locale = (locale or "en").strip().lower() or "en"
+        locales_to_try = [clean_locale] if clean_locale == "en" else [clean_locale, "en"]
+        types_to_try = [template_id, notification_type]
+
+        for scope_tenant, origin_label in (
+            (tenant_id, "tenant_db"),
+            ("**platform**", "platform_db"),
+        ):
+            for loc in locales_to_try:
+                for tpl_type in types_to_try:
+                    row = (
+                        self.db.query(NotificationTemplate)
+                        .filter(
+                            NotificationTemplate.tenant_id == scope_tenant,
+                            NotificationTemplate.type == tpl_type,
+                            NotificationTemplate.channel == channel,
+                            NotificationTemplate.locale == loc,
+                            NotificationTemplate.is_active.is_(True),
+                            NotificationTemplate.is_deleted.is_(False),
+                        )
+                        .order_by(NotificationTemplate.version.desc())
+                        .first()
+                    )
+                    if row is not None:
+                        return row, origin_label
+        return None, "builtin_validated"
+
+    def _resolve_config_service(self) -> CommunicationConfigurationService | None:
+        if self.config_service is not None:
+            return self.config_service
+        if self.db is None:
+            return None
+        try:
+            from .ai.FieldOpsAI.repositories.communication_configuration_repository import (
+                CommunicationConfigurationRepository,
+            )
+            return CommunicationConfigurationService(
+                repository=CommunicationConfigurationRepository(self.db, tenant_id="**platform**"),
+                db=self.db,
+            )
+        except Exception:
+            return None
+
+    def render_and_validate(
+        self,
+        *,
+        template_id: str,
+        channel: str,
+        tenant_id: str,
+        recipient_id: str | None = None,
+        job_id: str | None = None,
+        correlation_id: str | None = None,
+        context: Mapping[str, Any] | None = None,
+        locale: str = "en",
+        category: CommunicationMessageCategory = CommunicationMessageCategory.STANDARD,
+        custom_title: str | None = None,
+        custom_body: str | None = None,
+    ) -> dict[str, Any]:
+        norm_tenant = str(tenant_id or "").strip()
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+
+        spec = resolve_template_specification(template_id)
+        norm_channel = normalize_template_channel(channel)
+        if norm_channel not in spec["channels"]:
+            raise ValueError(
+                f"Template '{spec['template_id']}' does not support channel '{norm_channel}'."
+            )
+
+        safe_corr = (
+            str(correlation_id).strip()
+            if correlation_id and str(correlation_id).strip()
+            else str(uuid.uuid4())
+        )
+        raw_context = dict(context or {})
+        sanitized_vars = validate_template_variables(raw_context, tenant_id=norm_tenant)
+
+        for req_var in spec["required_variables"]:
+            val = sanitized_vars.get(req_var)
+            if val is None or not str(val).strip():
+                raise ValueError(
+                    f"Missing required template variable '{req_var}' for '{spec['template_id']}'."
+                )
+
+        # Preserve existing communication channel configuration checks (DISABLED / EMERGENCY_ONLY)
+        cfg_service = self._resolve_config_service()
+        delivery_reason_code = "CHANNEL_ENABLED"
+        if cfg_service is not None and norm_channel.upper() in {"SMS", "EMAIL"}:
+            decision = cfg_service.evaluate_delivery(norm_channel.upper(), category)
+            delivery_reason_code = getattr(
+                decision, "final_reason_code", getattr(decision, "reason_code", "CHANNEL_ENABLED")
+            )
+            if not decision.allowed:
+                raise ValueError(
+                    f"Communication channel '{norm_channel}' disabled: {delivery_reason_code}"
+                )
+
+        default_entry = DEFAULT_VALIDATED_TEMPLATE_CONTENT[spec["template_id"]][norm_channel]
+        db_row, template_origin = self._lookup_db_template(
+            tenant_id=norm_tenant,
+            template_id=spec["template_id"],
+            notification_type=spec["notification_type"],
+            channel=norm_channel,
+            locale=locale,
+        )
+
+        if custom_body is not None:
+            tpl_title = custom_title if custom_title is not None else default_entry.get("title")
+            tpl_body = custom_body
+            tpl_format = str(CHANNEL_TEMPLATE_CONSTRAINTS[norm_channel]["format"])
+            resolved_locale = (locale or "en").strip().lower() or "en"
+            template_origin = "custom_validated"
+        elif db_row is not None:
+            tpl_title = custom_title if custom_title is not None else db_row.title_template
+            tpl_body = db_row.body_template
+            tpl_format = str(getattr(db_row, "format", None) or CHANNEL_TEMPLATE_CONSTRAINTS[norm_channel]["format"]).lower()
+            resolved_locale = str(getattr(db_row, "locale", None) or "en")
+        else:
+            tpl_title = custom_title if custom_title is not None else default_entry.get("title")
+            tpl_body = default_entry["body"]
+            tpl_format = default_entry.get("format", "text")
+            resolved_locale = (locale or "en").strip().lower() or "en"
+
+        if tpl_format not in {"text", "html"}:
+            raise ValueError(f"Unsupported template format: {tpl_format}")
+
+        try:
+            inferred_names = _TEMPLATE_INJECTOR.infer_declarations(
+                body=tpl_body,
+                title=tpl_title,
+            )
+            validate_template_variables(inferred_names, tenant_id=norm_tenant)
+            if db_row is not None and isinstance(getattr(db_row, "variables", None), list):
+                declared_from_db = [
+                    v["name"] if isinstance(v, dict) else str(v)
+                    for v in db_row.variables
+                ]
+                validate_template_variables(declared_from_db, tenant_id=norm_tenant)
+
+            render_vars: dict[str, Any] = dict(sanitized_vars)
+            var_defs: list[PromptVariableDefinition] = []
+            for var_name in inferred_names:
+                is_req = var_name in spec["required_variables"]
+                default_val = "" if not is_req else None
+                if not is_req and var_name == "eta" and var_name not in render_vars:
+                    render_vars["eta"] = "soon"
+                    default_val = "soon"
+                elif not is_req and var_name not in render_vars:
+                    render_vars[var_name] = ""
+                var_defs.append(
+                    PromptVariableDefinition(
+                        name=var_name,
+                        required=is_req,
+                        default=default_val,
+                    )
+                )
+
+            rendered = _TEMPLATE_INJECTOR.render(
+                body=tpl_body,
+                variables=var_defs,
+                context=render_vars,
+                title=tpl_title,
+                html=(tpl_format == "html"),
+            )
+        except PromptVariableInjectionError as exc:
+            raise ValueError(f"Template validation/rendering failed: {exc}") from None
+
+        rendered_title = rendered.rendered_title
+        rendered_body = rendered.rendered_body
+        content_check = validate_rendered_content_constraints(
+            channel=norm_channel,
+            title=rendered_title,
+            body=rendered_body,
+            subject=rendered_title if norm_channel == "email" else None,
+        )
+
+        logger.info(
+            "Validated notification template rendered: template_id=%s channel=%s source=%s tenant_id=%s correlation_id=%s chars=%s",
+            spec["template_id"],
+            norm_channel,
+            template_origin,
+            norm_tenant,
+            safe_corr,
+            content_check["character_count"],
+        )
+
+        return {
+            "status": "ENABLED",
+            "template_source": "validated_templates",
+            "template_id": spec["template_id"],
+            "recipient_role": spec["recipient_role"],
+            "channel": norm_channel,
+            "locale": resolved_locale,
+            "format": tpl_format,
+            "title": rendered_title,
+            "subject": rendered_title if norm_channel == "email" else None,
+            "body": rendered_body,
+            "character_count": content_check["character_count"],
+            "character_limit": content_check["character_limit"],
+            "within_limit": content_check["within_limit"],
+            "delivery_reason_code": delivery_reason_code,
+            "template_origin": template_origin,
+            "validated": True,
+            "tenant_id": norm_tenant,
+            "job_id": str(job_id) if job_id is not None else None,
+            "recipient_id": str(recipient_id) if recipient_id is not None else None,
+            "correlation_id": safe_corr,
+        }
+
+    def validate_before_delivery(
+        self,
+        *,
+        channel: str,
+        title: str | None = None,
+        body: str,
+        subject: str | None = None,
+    ) -> dict[str, Any]:
+        """Enforce channel limits and secret/placeholder safety immediately prior to provider delivery."""
+        return validate_rendered_content_constraints(
+            channel=channel,
+            title=title,
+            body=body,
+            subject=subject,
+        )
+
+
+def _has_unsafe_rendered_content(
+    *,
+    title: str | None = None,
+    body: str | None = None,
+) -> bool:
+    """Return True if rendered outbound text contains unrendered placeholders or secret leaks."""
+    for value in (title, body):
+        if value is None:
+            continue
+        if _TEMPLATE_UNRENDERED_RE.search(value) or _TEMPLATE_SECRET_LEAK_RE.search(value):
+            return True
+    return False
+
+
+def get_notification_templates_config() -> dict[str, Any]:
+    """Return configuration contract for Add notification templates."""
+    return get_notification_template_catalog()
+
+
+def get_notification_templates_status() -> dict[str, str]:
+    """Return canonical status contract for Add notification templates."""
+    return dict(DEFAULT_NOTIFICATION_TEMPLATE_CONFIG)
+
+
+def add_notification_templates(
+    db: Session | None = None,
+    *,
+    template_id: str | None = None,
+    channel: str | None = None,
+    tenant_id: str | None = None,
+    recipient_id: str | None = None,
+    job_id: str | None = None,
+    correlation_id: str | None = None,
+    context: Mapping[str, Any] | None = None,
+    locale: str = "en",
+    category: CommunicationMessageCategory = CommunicationMessageCategory.STANDARD,
+    custom_title: str | None = None,
+    custom_body: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add notification templates.
+    Expected Output (JSON):
+    {
+        "status": "ENABLED",
+        "template_source": "validated_templates"
+    }
+    """
+    has_inputs = any(
+        val is not None for val in (template_id, channel, context, custom_title, custom_body)
+    )
+    if not run_checks and not has_inputs:
+        return dict(DEFAULT_NOTIFICATION_TEMPLATE_CONFIG)
+
+    service = ValidatedNotificationTemplateService(db)
+    resolved_tenant = tenant_id or "default"
+    resolved_tid = template_id or "customer.job_assigned"
+    resolved_channel = channel or "sms"
+    resolved_ctx = (
+        context
+        if context is not None
+        else {
+            "customer_name": "Customer",
+            "technician_name": "Technician",
+            "job_title": "Service Visit",
+            "job_location": "Service Address",
+            "eta": "15 mins",
+        }
+    )
+    return service.render_and_validate(
+        template_id=resolved_tid,
+        channel=resolved_channel,
+        tenant_id=resolved_tenant,
+        recipient_id=recipient_id,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        context=resolved_ctx,
+        locale=locale,
+        category=category,
+        custom_title=custom_title,
+        custom_body=custom_body,
+    )
+
+
+configure_notification_templates = add_notification_templates
+AddNotificationTemplates = add_notification_templates
+Add_notification_templates = add_notification_templates
+get_notification_template_status = get_notification_templates_status
+get_notification_template_config = get_notification_templates_config
+
 # ======================================================
 # Event Publisher
 # ======================================================
@@ -4463,6 +5043,15 @@ class NotificationRouter:
                 )
     
                 return False
+
+            if _has_unsafe_rendered_content(title=title, body=body):
+                logger.error(
+                    "Push content failed rendered template validation. Delivery skipped. job_id=%s tenant_id=%s correlation_id=%s",
+                    event.job_id,
+                    event.tenant_id,
+                    correlation_id_ctx.get(),
+                )
+                return False
     
             # --------------------------------------------------
             # Send push through existing FCM service
@@ -4593,6 +5182,15 @@ class NotificationRouter:
                     "Final SMS content exceeds the transport "
                     "limit. Delivery was skipped. job_id=%s",
                     event.job_id,
+                )
+                return False
+
+            if _has_unsafe_rendered_content(body=message_body):
+                logger.error(
+                    "Technician SMS content failed rendered template validation. Delivery skipped. job_id=%s tenant_id=%s correlation_id=%s",
+                    event.job_id,
+                    event.tenant_id,
+                    correlation_id_ctx.get(),
                 )
                 return False
 
@@ -4731,6 +5329,15 @@ class NotificationRouter:
                 "Final SMS content exceeds the transport "
                 "limit. Delivery was skipped. job_id=%s",
                 event.job_id,
+            )
+            return False
+
+        if _has_unsafe_rendered_content(body=message_body):
+            logger.error(
+                "Customer SMS content failed rendered template validation. Delivery skipped. job_id=%s tenant_id=%s correlation_id=%s",
+                event.job_id,
+                event.tenant_id,
+                correlation_id_ctx.get(),
             )
             return False
 
@@ -4906,6 +5513,15 @@ class NotificationRouter:
             logger.error(
                 "Final email body is empty. job_id=%s",
                 event.job_id,
+            )
+            return False
+
+        if _has_unsafe_rendered_content(title=subject, body=body_html):
+            logger.error(
+                "Customer email content failed rendered template validation. Delivery skipped. job_id=%s tenant_id=%s correlation_id=%s",
+                event.job_id,
+                event.tenant_id,
+                correlation_id_ctx.get(),
             )
             return False
 

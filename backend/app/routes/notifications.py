@@ -86,6 +86,7 @@ from app.services.notification_services import (
     NotificationDeliveryTracker,
     add_customer_notification_preferences,
     add_notification_retry_logic,
+    add_notification_templates,
     add_technician_notification_preferences,
     configure_customer_notification_preferences,
     configure_technician_notification_preferences,
@@ -95,6 +96,8 @@ from app.services.notification_services import (
     get_delivery_tracking_status,
     get_notification_retry_config,
     get_notification_retry_status,
+    get_notification_templates_config,
+    get_notification_templates_status,
     get_provider_failure_config,
     get_provider_failure_status,
     get_sendgrid_email_verification_config,
@@ -1894,6 +1897,58 @@ def post_handle_provider_failure_endpoint(
             allow_fallback=bool(body.get("allow_fallback", False)),
             escalate_on_auth=bool(body.get("escalate_on_auth", False)),
             escalate_on_terminal=bool(body.get("escalate_on_terminal", False)),
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ==========================================================
+# Validated Notification Templates Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/templates/status")
+def get_notification_templates_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status contract for Add notification templates."""
+    _ = authorization
+    return get_notification_templates_status()
+
+
+@router.get("/notifications/templates/config")
+def get_notification_templates_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return supported reusable notification templates, variables, and channel limits."""
+    _ = authorization
+    return get_notification_templates_config()
+
+
+@router.post("/notifications/templates/render")
+def post_render_validated_notification_template_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Validate and render a reusable customer or technician notification template."""
+    _ = authorization
+    body = payload or {}
+    try:
+        return add_notification_templates(
+            db=db,
+            template_id=body.get("template_id"),
+            channel=body.get("channel"),
+            tenant_id=x_tenant_id or body.get("tenant_id"),
+            recipient_id=body.get("recipient_id"),
+            job_id=body.get("job_id"),
+            correlation_id=body.get("correlation_id"),
+            context=body.get("context"),
+            locale=str(body.get("locale") or "en"),
+            custom_title=body.get("custom_title"),
+            custom_body=body.get("custom_body"),
             run_checks=True,
         )
     except ValueError as exc:

@@ -5252,6 +5252,52 @@ HandleProviderFailuresTask = handle_provider_failures_task
 Handle_provider_failures_task = handle_provider_failures_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Templates Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_templates_task",
+)
+def add_notification_templates_task(
+    template_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    context: Optional[dict[str, Any]] = None,
+    locale: str = "en",
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task entrypoint for validated notification templates."""
+    from app.services.notification_services import add_notification_templates
+    return add_notification_templates(
+        template_id=template_id,
+        channel=channel,
+        tenant_id=tenant_id,
+        recipient_id=recipient_id,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        context=context,
+        locale=locale,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_NOTIFICATION_TEMPLATE_CONFIG,
+    add_notification_templates,
+    get_notification_templates_config,
+    get_notification_templates_status,
+    AddNotificationTemplates,
+    Add_notification_templates,
+)
+
+AddNotificationTemplatesTask = add_notification_templates_task
+Add_notification_templates_task = add_notification_templates_task
+
+
 
 
 
