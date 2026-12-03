@@ -86,7 +86,9 @@ from app.services.notification_services import (
     NotificationDeliveryTracker,
     add_customer_notification_preferences,
     add_notification_retry_logic,
+    add_technician_notification_preferences,
     configure_customer_notification_preferences,
+    configure_technician_notification_preferences,
     get_customer_notification_preferences_config,
     get_customer_notification_preferences_status,
     get_delivery_tracking_config,
@@ -95,6 +97,8 @@ from app.services.notification_services import (
     get_notification_retry_status,
     get_sendgrid_email_verification_config,
     get_sendgrid_email_verification_status,
+    get_technician_notification_preferences_config,
+    get_technician_notification_preferences_status,
     track_notification_delivery,
     verify_sendgrid_email_integration,
 )
@@ -1710,4 +1714,126 @@ def post_verify_customer_notification_preferences_endpoint(
             run_checks=True,
         )
     except (CustomerPreferenceError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ==========================================================
+# Technician Notification Preferences Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/preferences/technician/status")
+def get_technician_notification_preferences_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status contract for Add technician notification preferences."""
+    _ = authorization
+    return get_technician_notification_preferences_status()
+
+
+@router.get("/notifications/preferences/technician/config")
+def get_technician_notification_preferences_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return supported technician channels, defaults, cache, and audit config."""
+    _ = authorization
+    return get_technician_notification_preferences_config()
+
+
+@router.get("/notifications/preferences/technician/{tech_id}")
+def get_technician_notification_preferences_endpoint(
+    tech_id: str,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Read tenant-scoped technician notification preferences and eligible channels."""
+    _ = authorization
+    from app.services.preferences import get_technician_eligible_channels
+
+    try:
+        eligibility = get_technician_eligible_channels(
+            db, tech_id, tenant_id=x_tenant_id
+        )
+        if not eligibility["found"]:
+            raise HTTPException(status_code=404, detail="Technician not found")
+        return {
+            "status": "CONFIGURED",
+            "recipient_type": "technician",
+            "channels": ["push", "sms", "email", "inapp"],
+            **eligibility,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.put("/notifications/preferences/technician/{tech_id}")
+def update_technician_notification_preferences_endpoint(
+    tech_id: str,
+    payload: dict,
+    request: Request,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Update tenant-scoped technician preferences, persist audit log, and invalidate cache."""
+    _ = authorization
+    from app.services.preferences import (
+        get_technician_eligible_channels,
+        update_technician_preferences,
+    )
+
+    correlation_id = request.headers.get("X-Correlation-ID")
+    try:
+        update_fields = {
+            k: v
+            for k, v in payload.items()
+            if k not in {"updated_by", "correlation_id"}
+        }
+        updated = update_technician_preferences(
+            db=db,
+            tech_id=tech_id,
+            new_prefs=update_fields,
+            updated_by=str(payload.get("updated_by") or tech_id),
+            tenant_id=x_tenant_id,
+            correlation_id=correlation_id or payload.get("correlation_id"),
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Technician not found")
+        eligibility = get_technician_eligible_channels(
+            db, tech_id, tenant_id=x_tenant_id
+        )
+        return {
+            "status": "CONFIGURED",
+            "recipient_type": "technician",
+            "channels": ["push", "sms", "email", "inapp"],
+            "preferences": updated,
+            "eligible_channels": eligibility["eligible_channels"],
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/notifications/preferences/technician/verify")
+def post_verify_technician_notification_preferences_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Verify technician preference evaluation and cache invalidation behavior."""
+    _ = authorization
+    body = payload or {}
+    try:
+        return configure_technician_notification_preferences(
+            db=db,
+            tenant_id=x_tenant_id or body.get("tenant_id"),
+            tech_id=body.get("tech_id"),
+            channel=body.get("channel"),
+            new_prefs=body.get("preferences"),
+            updated_by=str(body.get("updated_by") or "system"),
+            correlation_id=body.get("correlation_id"),
+            run_checks=True,
+        )
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))

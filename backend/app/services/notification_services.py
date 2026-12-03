@@ -38,7 +38,21 @@ from ..models import (
 from ..redis_client import get_redis_client
 from ..context import correlation_id_ctx
 
-from .preferences import get_technician_preferences
+from .preferences import (
+    DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
+    TECHNICIAN_NOTIFICATION_CHANNELS,
+    AddTechnicianNotificationPreferences,
+    Add_technician_notification_preferences,
+    add_technician_notification_preferences,
+    configure_technician_notification_preferences,
+    get_technician_eligible_channels,
+    get_technician_notification_preferences_config,
+    get_technician_notification_preferences_status,
+    get_technician_preferences,
+    get_technician_preferences_config,
+    get_technician_preferences_status,
+    is_technician_channel_enabled,
+)
 from .fcm import (
     DEFAULT_FCM_VERIFICATION_CONFIG,
     verify_fcm_integration,
@@ -3511,10 +3525,16 @@ class NotificationRouter:
                     True,
                 )
 
-            if channel == "in_app":
+            if channel in {"in_app", "inapp"}:
                 return preferences.get(
                     "inapp_enabled",
                     True,
+                )
+
+            if channel == "email":
+                return preferences.get(
+                    "email_enabled",
+                    False,
                 )
 
             return True
@@ -3587,6 +3607,10 @@ class NotificationRouter:
                     and not preferences.get(
                         "inapp_enabled",
                         True,
+                    )
+                    and not preferences.get(
+                        "email_enabled",
+                        False,
                     )
                 ):
                     return False

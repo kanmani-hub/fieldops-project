@@ -5155,6 +5155,48 @@ AddCustomerNotificationPreferencesTask = add_customer_notification_preferences_t
 Add_customer_notification_preferences_task = add_customer_notification_preferences_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Add Technician Notification Preferences Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_technician_notification_preferences_task",
+)
+def add_technician_notification_preferences_task(
+    tenant_id: Optional[str] = None,
+    tech_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for technician notification preferences configuration."""
+    from app.services.preferences import (
+        configure_technician_notification_preferences,
+    )
+    return configure_technician_notification_preferences(
+        tenant_id=tenant_id,
+        tech_id=tech_id,
+        channel=channel,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.preferences import (
+    DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
+    TECHNICIAN_NOTIFICATION_CHANNELS,
+    configure_technician_notification_preferences,
+    add_technician_notification_preferences,
+    get_technician_notification_preferences_config,
+    get_technician_notification_preferences_status,
+    AddTechnicianNotificationPreferences,
+    Add_technician_notification_preferences,
+)
+
+AddTechnicianNotificationPreferencesTask = add_technician_notification_preferences_task
+Add_technician_notification_preferences_task = add_technician_notification_preferences_task
+
+
 
 
 
