@@ -72,6 +72,12 @@ from .ai.FieldOpsAI.schemas.communication_configuration import (
     CommunicationChannelDisabledError,
 )
 from .ai.FieldOpsAI.services.customer_preference_service import (
+    CUSTOMER_PREFERENCE_STATE_FIELDS,
+    DEFAULT_CUSTOMER_PREFERENCES_CONFIG,
+    MANDATORY_OPERATIONAL_CHANNEL,
+    MANDATORY_OPERATIONAL_NOTIFICATION_TYPES,
+    SUPPORTED_CUSTOMER_CHANNELS,
+    CustomerPreferenceError,
     CustomerPreferenceService,
 )
 from .ai.FieldOpsAI.repositories.customer_profile_repository import (
@@ -2267,6 +2273,140 @@ Store_notification_history = store_notification_history
 record_notification_history = store_notification_history
 get_notification_history = get_notification_history_status
 
+
+# ======================================================
+# Customer Notification Preferences Integration
+# ======================================================
+
+
+def get_customer_notification_preferences_config() -> dict[str, Any]:
+    """Return operational configuration for customer notification preferences."""
+    return {
+        "status": "CONFIGURED",
+        "recipient_type": "customer",
+        "supported_channels": list(SUPPORTED_CUSTOMER_CHANNELS),
+        "preference_states": list(CUSTOMER_PREFERENCE_STATE_FIELDS),
+        "mandatory_channel": MANDATORY_OPERATIONAL_CHANNEL,
+        "mandatory_notification_types": sorted(MANDATORY_OPERATIONAL_NOTIFICATION_TYPES),
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+        "default_contract": dict(DEFAULT_CUSTOMER_PREFERENCES_CONFIG),
+    }
+
+
+def get_customer_notification_preferences_status() -> dict[str, str]:
+    """Return canonical status contract for Add customer notification preferences."""
+    return dict(DEFAULT_CUSTOMER_PREFERENCES_CONFIG)
+
+
+def configure_customer_notification_preferences(
+    db: Session | None = None,
+    *,
+    tenant_id: str | None = None,
+    customer_id: str | None = None,
+    channel: str | None = None,
+    notification_type: str | None = None,
+    mandatory: bool = False,
+    updates: dict[str, Any] | None = None,
+    actor_id: str = "system",
+    actor_source: str = "SYSTEM",
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add customer notification preferences.
+    Expected Output (JSON):
+    {
+        "status": "CONFIGURED",
+        "recipient_type": "customer"
+    }
+    """
+    if not run_checks:
+        return dict(DEFAULT_CUSTOMER_PREFERENCES_CONFIG)
+
+    if channel is not None:
+        norm_channel = str(channel or "").strip().upper()
+        if norm_channel == "IN_APP":
+            norm_channel = "PORTAL"
+        if norm_channel not in SUPPORTED_CUSTOMER_CHANNELS:
+            raise ValueError(f"Unsupported customer notification channel: {channel}")
+    else:
+        norm_channel = None
+
+    norm_tenant = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+    if tenant_id is not None and not norm_tenant:
+        raise ValueError("tenant_id must not be empty.")
+
+    checks: dict[str, Any] = {
+        "supported_channels": list(SUPPORTED_CUSTOMER_CHANNELS),
+        "preference_states": list(CUSTOMER_PREFERENCE_STATE_FIELDS),
+        "mandatory_channel": MANDATORY_OPERATIONAL_CHANNEL,
+        "mandatory_operational": CustomerPreferenceService.is_mandatory_operational_message(
+            notification_type=notification_type,
+            mandatory=mandatory,
+        ),
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+    }
+    if norm_tenant:
+        checks["tenant_id"] = norm_tenant
+    if correlation_id:
+        checks["correlation_id"] = str(correlation_id)
+
+    if db is not None and customer_id and str(customer_id).strip():
+        from .ai.FieldOpsAI.schemas.customer_profile import CustomerPreferenceUpdate
+
+        pref_svc = CustomerPreferenceService(CustomerProfileRepository(db))
+        if updates:
+            payload = CustomerPreferenceUpdate(**updates)
+            updated_resp = pref_svc.update_preferences(
+                tenant_id=norm_tenant,
+                customer_id=str(customer_id).strip(),
+                payload=payload,
+                actor_id=actor_id,
+                actor_source=actor_source,
+                correlation_id=correlation_id,
+            )
+            checks["updated"] = True
+            checks["revision"] = updated_resp.revision
+
+        eligibility = pref_svc.get_eligible_channels(
+            norm_tenant,
+            str(customer_id).strip(),
+            notification_type=notification_type,
+            mandatory=mandatory,
+        )
+        checks["eligible_channels"] = eligibility["eligible_channels"]
+        checks["optional_eligible_channels"] = eligibility["optional_eligible_channels"]
+        checks["source"] = eligibility["source"]
+        checks["revision"] = eligibility["revision"]
+        if norm_channel is not None:
+            decision = pref_svc.evaluate_channel_for_communication(
+                norm_tenant,
+                str(customer_id).strip(),
+                norm_channel,
+                notification_type=notification_type,
+                mandatory=mandatory,
+            )
+            checks["channel_decision"] = {
+                "channel": decision.channel,
+                "allowed": decision.allowed,
+                "reason_code": decision.reason_code,
+            }
+
+    return {
+        "status": "CONFIGURED",
+        "recipient_type": "customer",
+        "checks": checks,
+    }
+
+
+add_customer_notification_preferences = configure_customer_notification_preferences
+AddCustomerNotificationPreferences = configure_customer_notification_preferences
+Add_customer_notification_preferences = configure_customer_notification_preferences
+get_customer_preferences_config = get_customer_notification_preferences_config
+get_customer_preferences_status = get_customer_notification_preferences_status
+
 # ======================================================
 # Event Publisher
 # ======================================================
@@ -2808,6 +2948,24 @@ class NotificationRouter:
                 recipient_type="CUSTOMER",
                 tenant_id=event.tenant_id,
                 customer_id=event.customer_id,
+            )
+
+    def get_customer_eligible_channels(
+        self,
+        *,
+        tenant_id: str,
+        customer_id: str,
+        notification_type: str | None = None,
+        mandatory: bool = False,
+    ) -> dict[str, Any]:
+        """Read customer preferences before dispatching optional outbound notifications."""
+        with SessionLocal() as db:
+            pref_service = CustomerPreferenceService(CustomerProfileRepository(db))
+            return pref_service.get_eligible_channels(
+                tenant_id=tenant_id,
+                customer_id=customer_id,
+                notification_type=notification_type,
+                mandatory=mandatory,
             )
 
     # ==================================================

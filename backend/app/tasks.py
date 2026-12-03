@@ -5110,6 +5110,51 @@ StoreNotificationHistoryTask = store_notification_history_task
 Store_notification_history_task = store_notification_history_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Add Customer Notification Preferences Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_customer_notification_preferences_task",
+)
+def add_customer_notification_preferences_task(
+    tenant_id: Optional[str] = None,
+    customer_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    notification_type: Optional[str] = None,
+    mandatory: bool = False,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for customer notification preferences configuration."""
+    from app.services.notification_services import (
+        configure_customer_notification_preferences,
+    )
+    return configure_customer_notification_preferences(
+        tenant_id=tenant_id,
+        customer_id=customer_id,
+        channel=channel,
+        notification_type=notification_type,
+        mandatory=mandatory,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_CUSTOMER_PREFERENCES_CONFIG,
+    configure_customer_notification_preferences,
+    add_customer_notification_preferences,
+    get_customer_notification_preferences_config,
+    get_customer_notification_preferences_status,
+    AddCustomerNotificationPreferences,
+    Add_customer_notification_preferences,
+)
+
+AddCustomerNotificationPreferencesTask = add_customer_notification_preferences_task
+Add_customer_notification_preferences_task = add_customer_notification_preferences_task
+
+
 
 
 

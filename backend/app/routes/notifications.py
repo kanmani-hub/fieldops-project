@@ -84,7 +84,11 @@ from app.services.sms.twilio_service import (
 )
 from app.services.notification_services import (
     NotificationDeliveryTracker,
+    add_customer_notification_preferences,
     add_notification_retry_logic,
+    configure_customer_notification_preferences,
+    get_customer_notification_preferences_config,
+    get_customer_notification_preferences_status,
     get_delivery_tracking_config,
     get_delivery_tracking_status,
     get_notification_retry_config,
@@ -1567,4 +1571,143 @@ def post_verify_notification_retry_endpoint(
             run_checks=True,
         )
     except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ==========================================================
+# Customer Notification Preferences Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/preferences/customer/status")
+def get_customer_notification_preferences_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status contract for Add customer notification preferences."""
+    _ = authorization
+    return get_customer_notification_preferences_status()
+
+
+@router.get("/notifications/preferences/customer/config")
+def get_customer_notification_preferences_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return supported channels, preference states, and mandatory rules config."""
+    _ = authorization
+    return get_customer_notification_preferences_config()
+
+
+@router.get("/notifications/preferences/customer/{customer_id}")
+def get_customer_notification_preferences_endpoint(
+    customer_id: str,
+    notification_type: Optional[str] = None,
+    mandatory: bool = False,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Read tenant-scoped customer notification preferences and eligible channels."""
+    _ = authorization
+    from app.services.ai.FieldOpsAI.repositories.customer_profile_repository import (
+        CustomerProfileRepository,
+    )
+    from app.services.ai.FieldOpsAI.services.customer_preference_service import (
+        CustomerPreferenceError,
+        CustomerPreferenceService,
+    )
+
+    try:
+        pref_svc = CustomerPreferenceService(CustomerProfileRepository(db))
+        prefs = pref_svc.get_preferences(x_tenant_id, customer_id)
+        eligibility = pref_svc.get_eligible_channels(
+            x_tenant_id,
+            customer_id,
+            notification_type=notification_type,
+            mandatory=mandatory,
+        )
+        return {
+            "status": "CONFIGURED",
+            "recipient_type": "customer",
+            "preferences": prefs.model_dump(),
+            "eligibility": eligibility,
+        }
+    except (CustomerPreferenceError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.put("/notifications/preferences/customer/{customer_id}")
+def update_customer_notification_preferences_endpoint(
+    customer_id: str,
+    payload: dict,
+    request: Request,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Update tenant-scoped customer notification preferences with audit trail."""
+    _ = authorization
+    from app.services.ai.FieldOpsAI.repositories.customer_profile_repository import (
+        CustomerProfileRepository,
+    )
+    from app.services.ai.FieldOpsAI.schemas.customer_profile import (
+        CustomerPreferenceUpdate,
+    )
+    from app.services.ai.FieldOpsAI.services.customer_preference_service import (
+        CustomerPreferenceError,
+        CustomerPreferenceService,
+    )
+
+    correlation_id = request.headers.get("X-Correlation-ID")
+    try:
+        update_fields = {
+            k: v
+            for k, v in payload.items()
+            if k not in {"actor_id", "actor_source", "correlation_id"}
+        }
+        parsed = CustomerPreferenceUpdate(**update_fields)
+        pref_svc = CustomerPreferenceService(CustomerProfileRepository(db))
+        updated = pref_svc.update_preferences(
+            tenant_id=x_tenant_id,
+            customer_id=customer_id,
+            payload=parsed,
+            actor_id=str(payload.get("actor_id") or customer_id),
+            actor_source=str(payload.get("actor_source") or "CUSTOMER"),
+            correlation_id=correlation_id or payload.get("correlation_id"),
+        )
+        return {
+            "status": "CONFIGURED",
+            "recipient_type": "customer",
+            "preferences": updated.model_dump(),
+        }
+    except (CustomerPreferenceError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/notifications/preferences/customer/verify")
+def post_verify_customer_notification_preferences_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Verify customer preference evaluation and mandatory operational rules."""
+    _ = authorization
+    from app.services.ai.FieldOpsAI.services.customer_preference_service import (
+        CustomerPreferenceError,
+    )
+
+    body = payload or {}
+    try:
+        return configure_customer_notification_preferences(
+            db=db,
+            tenant_id=x_tenant_id or body.get("tenant_id"),
+            customer_id=body.get("customer_id"),
+            channel=body.get("channel"),
+            notification_type=body.get("notification_type"),
+            mandatory=bool(body.get("mandatory", False)),
+            updates=body.get("updates"),
+            correlation_id=body.get("correlation_id"),
+            run_checks=True,
+        )
+    except (CustomerPreferenceError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc))

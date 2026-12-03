@@ -37,6 +37,39 @@ class CustomerPreferenceValidationError(CustomerPreferenceError):
     pass
 
 
+SUPPORTED_CUSTOMER_CHANNELS: tuple[str, ...] = ("SMS", "EMAIL", "PUSH", "PORTAL")
+
+CUSTOMER_PREFERENCE_STATE_FIELDS: tuple[str, ...] = (
+    "sms_enabled",
+    "email_enabled",
+    "push_enabled",
+    "portal_enabled",
+    "daily_engagement_enabled",
+    "preferred_locale",
+    "timezone",
+    "quiet_hours_start",
+    "quiet_hours_end",
+)
+
+MANDATORY_OPERATIONAL_NOTIFICATION_TYPES: frozenset[str] = frozenset(
+    {
+        "safety_alert",
+        "safety_critical",
+        "mandatory_operational",
+        "account_security",
+        "emergency_cancellation",
+        "job_safety_alert",
+    }
+)
+
+MANDATORY_OPERATIONAL_CHANNEL = "PORTAL"
+
+DEFAULT_CUSTOMER_PREFERENCES_CONFIG: dict[str, str] = {
+    "status": "CONFIGURED",
+    "recipient_type": "customer",
+}
+
+
 class CustomerPreferenceService:
     def __init__(self, repository: CustomerProfileRepository):
         self.repository = repository
@@ -257,22 +290,23 @@ class CustomerPreferenceService:
         t_id = self._validate_tenant_id(tenant_id)
         c_id = self._validate_identifier(customer_id, "customer_id", 50)
 
-        if channel == "IN_APP":
-            channel = "PORTAL"
+        norm_channel = str(channel or "").strip().upper()
+        if norm_channel == "IN_APP":
+            norm_channel = "PORTAL"
 
-        if channel not in ("SMS", "EMAIL", "PUSH", "PORTAL"):
+        if norm_channel not in SUPPORTED_CUSTOMER_CHANNELS:
             raise CustomerPreferenceValidationError(
                 f"Invalid channel: {channel}"
             )
 
-        channel_attr = f"{channel.lower()}_enabled"
+        channel_attr = f"{norm_channel.lower()}_enabled"
         profile = self.repository.get_by_customer(t_id, c_id)
 
         if not profile:
-            allowed = channel != "PUSH"
+            allowed = norm_channel != "PUSH"
             return CustomerPreferenceDecision(
                 allowed=allowed,
-                channel=channel,  # type: ignore
+                channel=norm_channel,  # type: ignore
                 reason_code=(
                     "CUSTOMER_COMPATIBILITY_DEFAULT_ALLOWED"
                     if allowed
@@ -286,7 +320,7 @@ class CustomerPreferenceService:
 
         return CustomerPreferenceDecision(
             allowed=allowed,
-            channel=channel,  # type: ignore
+            channel=norm_channel,  # type: ignore
             reason_code=(
                 "CUSTOMER_PREFERENCE_ENABLED"
                 if allowed
@@ -295,3 +329,97 @@ class CustomerPreferenceService:
             source="PROFILE",
             revision=profile.revision,
         )
+
+    @staticmethod
+    def is_mandatory_operational_message(
+        *,
+        notification_type: Optional[str] = None,
+        mandatory: bool = False,
+    ) -> bool:
+        """Return True if communication is mandatory/safety-critical and must not be silently dropped."""
+        if mandatory:
+            return True
+        if notification_type and str(notification_type).strip().lower() in MANDATORY_OPERATIONAL_NOTIFICATION_TYPES:
+            return True
+        return False
+
+    def evaluate_channel_for_communication(
+        self,
+        tenant_id: Optional[str],
+        customer_id: str,
+        channel: str,
+        *,
+        notification_type: Optional[str] = None,
+        mandatory: bool = False,
+    ) -> CustomerPreferenceDecision:
+        """
+        Evaluate channel eligibility respecting optional communication preferences
+        without bypassing explicit mandatory/safety-critical operational messages.
+        """
+        decision = self.evaluate_channel(tenant_id, customer_id, channel)
+        if not decision.allowed and self.is_mandatory_operational_message(
+            notification_type=notification_type,
+            mandatory=mandatory,
+        ):
+            return CustomerPreferenceDecision(
+                allowed=True,
+                channel=decision.channel,
+                reason_code="MANDATORY_OPERATIONAL_OVERRIDE",
+                source=decision.source,
+                revision=decision.revision,
+            )
+        return decision
+
+    def get_eligible_channels(
+        self,
+        tenant_id: Optional[str],
+        customer_id: str,
+        *,
+        notification_type: Optional[str] = None,
+        mandatory: bool = False,
+    ) -> dict:
+        """Read customer preferences and return eligible channels before outbound delivery."""
+        prefs = self.get_preferences(tenant_id, customer_id)
+        is_mandatory = self.is_mandatory_operational_message(
+            notification_type=notification_type,
+            mandatory=mandatory,
+        )
+        decisions: dict[str, CustomerPreferenceDecision] = {}
+        eligible_channels: list[str] = []
+        optional_channels: list[str] = []
+        for ch in SUPPORTED_CUSTOMER_CHANNELS:
+            opt_dec = self.evaluate_channel(tenant_id, customer_id, ch)
+            if opt_dec.allowed:
+                optional_channels.append(ch)
+            eff_dec = self.evaluate_channel_for_communication(
+                tenant_id,
+                customer_id,
+                ch,
+                notification_type=notification_type,
+                mandatory=is_mandatory,
+            )
+            decisions[ch] = eff_dec
+            if eff_dec.allowed:
+                eligible_channels.append(ch)
+
+        return {
+            "tenant_id": prefs.tenant_id,
+            "customer_id": prefs.customer_id,
+            "recipient_type": "customer",
+            "source": prefs.source,
+            "revision": prefs.revision,
+            "preferred_locale": prefs.preferred_locale,
+            "daily_engagement_enabled": prefs.daily_engagement_enabled,
+            "mandatory_operational": is_mandatory,
+            "mandatory_channel": MANDATORY_OPERATIONAL_CHANNEL,
+            "optional_eligible_channels": optional_channels,
+            "eligible_channels": eligible_channels,
+            "channel_states": {
+                ch: {
+                    "allowed": dec.allowed,
+                    "reason_code": dec.reason_code,
+                    "source": dec.source,
+                }
+                for ch, dec in decisions.items()
+            },
+        }
