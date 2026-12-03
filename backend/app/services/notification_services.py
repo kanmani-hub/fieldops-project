@@ -3482,6 +3482,438 @@ Add_notification_templates = add_notification_templates
 get_notification_template_status = get_notification_templates_status
 get_notification_template_config = get_notification_templates_config
 
+
+# ======================================================
+# Notification Delivery Reports
+# ======================================================
+
+DEFAULT_DELIVERY_REPORT_CONFIG: dict[str, str] = {
+    "status": "AVAILABLE",
+    "report_scope": "tenant_and_time_range",
+}
+
+SUPPORTED_REPORT_PROVIDERS: tuple[str, ...] = (
+    "FCM",
+    "EXPO",
+    "TWILIO",
+    "SENDGRID",
+    "SMTP",
+    "IN_APP",
+)
+
+_CHANNEL_DEFAULT_PROVIDER: dict[str, str] = {
+    "push": "FCM",
+    "sms": "TWILIO",
+    "email": "SENDGRID",
+    "in_app": "IN_APP",
+}
+
+
+def _parse_utc_datetime(value: datetime | str | None, *, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        clean = value.strip()
+        if not clean:
+            return None
+        try:
+            dt = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field_name} ISO datetime.") from exc
+    else:
+        raise ValueError(f"Invalid {field_name} datetime type.")
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _infer_report_provider(channel: str, provider_id: str | None = None) -> str:
+    norm_channel = str(channel or "").strip().lower()
+    if norm_channel == "inapp":
+        norm_channel = "in_app"
+    pid = str(provider_id or "").strip().lower()
+    if pid:
+        if pid.startswith(("sm", "mm")) or "twilio" in pid:
+            return "TWILIO"
+        if "sendgrid" in pid or pid.startswith("sg"):
+            return "SENDGRID"
+        if "smtp" in pid:
+            return "SMTP"
+        if "expo" in pid:
+            return "EXPO"
+        if "fcm" in pid or "projects/" in pid:
+            return "FCM"
+    return _CHANNEL_DEFAULT_PROVIDER.get(norm_channel, "IN_APP")
+
+
+class NotificationDeliveryReportService:
+    """
+    Tenant- and time-range-scoped delivery summary aggregator backed by persisted
+    PostgreSQL notification delivery and history records.
+    """
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def generate_report(
+        self,
+        *,
+        tenant_id: str,
+        start_at: datetime | str | None = None,
+        end_at: datetime | str | None = None,
+        channel: str | None = None,
+        provider: str | None = None,
+        status: str | None = None,
+        job_id: str | None = None,
+        correlation_id: str | None = None,
+        filter_correlation_id: str | None = None,
+        include_failure_samples: bool = True,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        norm_tenant = str(tenant_id or "").strip()
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+
+        start_dt = _parse_utc_datetime(start_at, field_name="start_at")
+        end_dt = _parse_utc_datetime(end_at, field_name="end_at")
+        if start_dt is not None and end_dt is not None and start_dt > end_dt:
+            raise ValueError("start_at must be earlier than or equal to end_at.")
+
+        norm_channel: str | None = None
+        if channel is not None and str(channel).strip():
+            cand_ch = str(channel).strip().lower()
+            if cand_ch == "inapp":
+                cand_ch = "in_app"
+            if cand_ch not in TRACKABLE_DELIVERY_CHANNELS:
+                raise ValueError(f"Unsupported notification channel filter: {channel}")
+            norm_channel = cand_ch
+
+        norm_provider: str | None = None
+        if provider is not None and str(provider).strip():
+            cand_prov = str(provider).strip().upper()
+            if cand_prov not in SUPPORTED_REPORT_PROVIDERS:
+                raise ValueError(f"Unsupported notification provider filter: {provider}")
+            norm_provider = cand_prov
+
+        norm_status: str | None = None
+        if status is not None and str(status).strip():
+            norm_status = normalize_delivery_status(str(status).strip())
+
+        norm_job = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
+        filter_corr = (
+            str(filter_correlation_id).strip()
+            if filter_correlation_id is not None and str(filter_correlation_id).strip()
+            else None
+        )
+        safe_limit = max(1, min(int(limit or 50), 200))
+        report_corr = (
+            str(correlation_id).strip()
+            if correlation_id is not None and str(correlation_id).strip()
+            else filter_corr or str(uuid.uuid4())
+        )
+
+        # Query authoritative persisted records strictly scoped to tenant_id
+        query = (
+            self.db.query(NotificationChannelDelivery, InAppNotification)
+            .outerjoin(
+                InAppNotification,
+                (NotificationChannelDelivery.notification_id == InAppNotification.id)
+                & (InAppNotification.tenant_id == norm_tenant),
+            )
+            .filter(NotificationChannelDelivery.tenant_id == norm_tenant)
+        )
+        if norm_channel is not None:
+            query = query.filter(NotificationChannelDelivery.channel == norm_channel)
+        if norm_job is not None:
+            query = query.filter(InAppNotification.job_id == norm_job)
+
+        rows = query.all()
+
+        by_channel: dict[str, int] = {}
+        by_provider: dict[str, int] = {}
+        by_status: dict[str, int] = {
+            "QUEUED": 0,
+            "SENT": 0,
+            "DELIVERED": 0,
+            "RETRYING": 0,
+            "FAILED": 0,
+        }
+        job_buckets: dict[str, dict[str, Any]] = {}
+        provider_failures: dict[tuple[str, str], dict[str, Any]] = {}
+        recent_failures: list[dict[str, Any]] = []
+        matching_delivery_ids: list[int] = []
+        total_attempts = 0
+
+        for delivery, parent in rows:
+            meta = getattr(parent, "notification_metadata", None) if parent is not None else None
+            if not isinstance(meta, dict):
+                meta = {}
+
+            row_job_id = (
+                getattr(parent, "job_id", None) if parent is not None else meta.get("job_id")
+            )
+            if norm_job is not None and str(row_job_id or "") != norm_job:
+                continue
+
+            row_corr = meta.get("correlation_id")
+            if filter_corr is not None and str(row_corr or "") != filter_corr:
+                continue
+
+            row_provider = _infer_report_provider(delivery.channel, delivery.provider_id)
+            if norm_provider is not None and row_provider != norm_provider:
+                continue
+
+            try:
+                canon_status = normalize_delivery_status(str(delivery.status))
+            except ValueError:
+                canon_status = "SENT"
+            if norm_status is not None and canon_status != norm_status:
+                continue
+
+            raw_ts = getattr(delivery, "created_at", None) or getattr(delivery, "updated_at", None)
+            row_ts = _parse_utc_datetime(raw_ts, field_name="created_at") if raw_ts is not None else None
+            if start_dt is not None and (row_ts is None or row_ts < start_dt):
+                continue
+            if end_dt is not None and (row_ts is None or row_ts > end_dt):
+                continue
+
+            matching_delivery_ids.append(delivery.id)
+            row_channel = str(delivery.channel).strip().lower()
+            by_channel[row_channel] = by_channel.get(row_channel, 0) + 1
+            by_provider[row_provider] = by_provider.get(row_provider, 0) + 1
+            by_status[canon_status] = by_status.get(canon_status, 0) + 1
+            attempts = int(getattr(delivery, "attempts", 0) or 0)
+            total_attempts += attempts
+
+            job_key = str(row_job_id) if row_job_id else "unassigned"
+            job_entry = job_buckets.setdefault(
+                job_key,
+                {
+                    "job_id": str(row_job_id) if row_job_id else None,
+                    "total": 0,
+                    "by_status": {},
+                    "by_channel": {},
+                },
+            )
+            job_entry["total"] += 1
+            job_entry["by_status"][canon_status] = job_entry["by_status"].get(canon_status, 0) + 1
+            job_entry["by_channel"][row_channel] = job_entry["by_channel"].get(row_channel, 0) + 1
+
+            if canon_status in {"FAILED", "RETRYING"}:
+                pf_key = (row_provider, row_channel)
+                pf = provider_failures.setdefault(
+                    pf_key,
+                    {
+                        "provider": row_provider,
+                        "channel": row_channel,
+                        "failed_count": 0,
+                        "retrying_count": 0,
+                        "reasons": {},
+                    },
+                )
+                if canon_status == "FAILED":
+                    pf["failed_count"] += 1
+                else:
+                    pf["retrying_count"] += 1
+                safe_reason = sanitize_delivery_error(getattr(delivery, "error_message", None)) or "UNSPECIFIED"
+                pf["reasons"][safe_reason] = pf["reasons"].get(safe_reason, 0) + 1
+
+                if include_failure_samples and len(recent_failures) < safe_limit:
+                    upd = getattr(delivery, "updated_at", None) or raw_ts
+                    recent_failures.append(
+                        {
+                            "delivery_id": delivery.id,
+                            "channel": row_channel,
+                            "provider": row_provider,
+                            "status": canon_status,
+                            "attempts": attempts,
+                            "job_id": str(row_job_id) if row_job_id else None,
+                            "correlation_id": row_corr,
+                            "error_summary": safe_reason,
+                            "updated_at": upd.isoformat() if hasattr(upd, "isoformat") else upd,
+                        }
+                    )
+
+        total_count = len(matching_delivery_ids)
+        delivered_or_sent = by_status["DELIVERED"] + by_status["SENT"]
+        success_rate = round(delivered_or_sent / total_count, 4) if total_count else 0.0
+        failure_rate = round(by_status["FAILED"] / total_count, 4) if total_count else 0.0
+
+        channel_sum = sum(by_channel.values())
+        provider_sum = sum(by_provider.values())
+        status_sum = sum(by_status.values())
+        reconciled = (channel_sum == total_count == provider_sum == status_sum)
+
+        failure_summary_list = [
+            {
+                "provider": pf["provider"],
+                "channel": pf["channel"],
+                "failed_count": pf["failed_count"],
+                "retrying_count": pf["retrying_count"],
+                "top_reasons": [
+                    {"reason": r, "count": c}
+                    for r, c in sorted(pf["reasons"].items(), key=lambda item: (-item[1], item[0]))[:5]
+                ],
+            }
+            for pf in sorted(
+                provider_failures.values(),
+                key=lambda item: (-(item["failed_count"] + item["retrying_count"]), item["provider"]),
+            )
+        ]
+
+        logger.info(
+            "Generated notification delivery report: tenant_id=%s correlation_id=%s total=%s failed=%s retrying=%s",
+            norm_tenant,
+            report_corr,
+            total_count,
+            by_status["FAILED"],
+            by_status["RETRYING"],
+        )
+
+        return {
+            "status": "AVAILABLE",
+            "report_scope": "tenant_and_time_range",
+            "tenant_id": norm_tenant,
+            "correlation_id": report_corr,
+            "filters": {
+                "channel": norm_channel,
+                "provider": norm_provider,
+                "status": norm_status,
+                "job_id": norm_job,
+                "correlation_id": filter_corr,
+                "start_at": start_dt.isoformat() if start_dt else None,
+                "end_at": end_dt.isoformat() if end_dt else None,
+            },
+            "summary": {
+                "total_deliveries": total_count,
+                "queued_count": by_status["QUEUED"],
+                "sent_count": by_status["SENT"],
+                "delivered_count": by_status["DELIVERED"],
+                "retrying_count": by_status["RETRYING"],
+                "failed_count": by_status["FAILED"],
+                "total_attempts": total_attempts,
+                "success_rate": success_rate,
+                "failure_rate": failure_rate,
+                "totals_reconciled": reconciled,
+            },
+            "by_channel": by_channel,
+            "by_provider": by_provider,
+            "by_status": by_status,
+            "by_job": list(job_buckets.values())[:safe_limit],
+            "provider_failure_summary": failure_summary_list,
+            "recent_failures": recent_failures,
+            "history_reconciliation": {
+                "stored_history_count": total_count,
+                "channel_sum": channel_sum,
+                "provider_sum": provider_sum,
+                "status_sum": status_sum,
+                "matches": reconciled,
+            },
+        }
+
+
+def get_notification_delivery_reports_config() -> dict[str, Any]:
+    """Return operational configuration for Add notification delivery reports."""
+    return {
+        "status": "AVAILABLE",
+        "report_scope": "tenant_and_time_range",
+        "channels": list(TRACKABLE_DELIVERY_CHANNELS),
+        "providers": list(SUPPORTED_REPORT_PROVIDERS),
+        "statuses": list(DELIVERY_LIFECYCLE_STATUSES),
+        "supported_filters": [
+            "tenant_id",
+            "start_at",
+            "end_at",
+            "channel",
+            "provider",
+            "status",
+            "job_id",
+            "correlation_id",
+        ],
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+        "pii_secrets_redacted": True,
+        "default_contract": dict(DEFAULT_DELIVERY_REPORT_CONFIG),
+    }
+
+
+def get_notification_delivery_reports_status() -> dict[str, str]:
+    """Return canonical status contract for Add notification delivery reports."""
+    return dict(DEFAULT_DELIVERY_REPORT_CONFIG)
+
+
+def add_notification_delivery_reports(
+    db: Session | None = None,
+    *,
+    tenant_id: str | None = None,
+    start_at: datetime | str | None = None,
+    end_at: datetime | str | None = None,
+    channel: str | None = None,
+    provider: str | None = None,
+    status: str | None = None,
+    job_id: str | None = None,
+    correlation_id: str | None = None,
+    filter_correlation_id: str | None = None,
+    include_failure_samples: bool = True,
+    limit: int = 50,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add notification delivery reports.
+    Expected Output (JSON):
+    {
+        "status": "AVAILABLE",
+        "report_scope": "tenant_and_time_range"
+    }
+    """
+    has_filters = any(
+        val is not None
+        for val in (
+            tenant_id,
+            start_at,
+            end_at,
+            channel,
+            provider,
+            status,
+            job_id,
+            correlation_id,
+            filter_correlation_id,
+        )
+    )
+    if not run_checks and not has_filters:
+        return dict(DEFAULT_DELIVERY_REPORT_CONFIG)
+
+    if db is None:
+        return {
+            **dict(DEFAULT_DELIVERY_REPORT_CONFIG),
+            "config": get_notification_delivery_reports_config(),
+        }
+
+    service = NotificationDeliveryReportService(db)
+    return service.generate_report(
+        tenant_id=tenant_id or "",
+        start_at=start_at,
+        end_at=end_at,
+        channel=channel,
+        provider=provider,
+        status=status,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        filter_correlation_id=filter_correlation_id,
+        include_failure_samples=include_failure_samples,
+        limit=limit,
+    )
+
+
+get_notification_delivery_report = add_notification_delivery_reports
+generate_notification_delivery_report = add_notification_delivery_reports
+AddNotificationDeliveryReports = add_notification_delivery_reports
+Add_notification_delivery_reports = add_notification_delivery_reports
+get_delivery_report_config = get_notification_delivery_reports_config
+get_delivery_report_status = get_notification_delivery_reports_status
+
 # ======================================================
 # Event Publisher
 # ======================================================

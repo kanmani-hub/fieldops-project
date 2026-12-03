@@ -85,6 +85,7 @@ from app.services.sms.twilio_service import (
 from app.services.notification_services import (
     NotificationDeliveryTracker,
     add_customer_notification_preferences,
+    add_notification_delivery_reports,
     add_notification_retry_logic,
     add_notification_templates,
     add_technician_notification_preferences,
@@ -94,6 +95,8 @@ from app.services.notification_services import (
     get_customer_notification_preferences_status,
     get_delivery_tracking_config,
     get_delivery_tracking_status,
+    get_notification_delivery_reports_config,
+    get_notification_delivery_reports_status,
     get_notification_retry_config,
     get_notification_retry_status,
     get_notification_templates_config,
@@ -1949,6 +1952,94 @@ def post_render_validated_notification_template_endpoint(
             locale=str(body.get("locale") or "en"),
             custom_title=body.get("custom_title"),
             custom_body=body.get("custom_body"),
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ==========================================================
+# Notification Delivery Reports Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/reports/status")
+def get_notification_delivery_reports_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status contract for Add notification delivery reports."""
+    _ = authorization
+    return get_notification_delivery_reports_status()
+
+
+@router.get("/notifications/reports/config")
+def get_notification_delivery_reports_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return supported delivery report scopes, channels, providers, and filters."""
+    _ = authorization
+    return get_notification_delivery_reports_config()
+
+
+@router.get("/notifications/reports/delivery")
+def get_notification_delivery_report_endpoint(
+    channel: Optional[str] = None,
+    provider: Optional[str] = None,
+    status: Optional[str] = None,
+    job_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    filter_correlation_id: Optional[str] = None,
+    start_at: Optional[str] = None,
+    end_at: Optional[str] = None,
+    limit: int = 50,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Return tenant- and time-range-scoped notification delivery summary report."""
+    _ = authorization
+    try:
+        return add_notification_delivery_reports(
+            db=db,
+            tenant_id=x_tenant_id,
+            start_at=start_at,
+            end_at=end_at,
+            channel=channel,
+            provider=provider,
+            status=status,
+            job_id=job_id,
+            correlation_id=correlation_id,
+            filter_correlation_id=filter_correlation_id,
+            limit=limit,
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/notifications/reports/delivery")
+def post_notification_delivery_report_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Generate a tenant- and time-range-scoped notification delivery summary report."""
+    _ = authorization
+    body = payload or {}
+    try:
+        return add_notification_delivery_reports(
+            db=db,
+            tenant_id=x_tenant_id or body.get("tenant_id"),
+            start_at=body.get("start_at"),
+            end_at=body.get("end_at"),
+            channel=body.get("channel"),
+            provider=body.get("provider"),
+            status=body.get("status"),
+            job_id=body.get("job_id"),
+            correlation_id=body.get("correlation_id"),
+            filter_correlation_id=body.get("filter_correlation_id"),
+            limit=int(body.get("limit") or 50),
             run_checks=True,
         )
     except ValueError as exc:

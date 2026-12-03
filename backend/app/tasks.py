@@ -5298,6 +5298,52 @@ AddNotificationTemplatesTask = add_notification_templates_task
 Add_notification_templates_task = add_notification_templates_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Delivery Reports Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_delivery_reports_task",
+)
+def add_notification_delivery_reports_task(
+    tenant_id: Optional[str] = None,
+    start_at: Optional[str] = None,
+    end_at: Optional[str] = None,
+    channel: Optional[str] = None,
+    provider: Optional[str] = None,
+    status: Optional[str] = None,
+    job_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task entrypoint for notification delivery reports."""
+    from app.services.notification_services import add_notification_delivery_reports
+    return add_notification_delivery_reports(
+        tenant_id=tenant_id,
+        start_at=start_at,
+        end_at=end_at,
+        channel=channel,
+        provider=provider,
+        status=status,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_DELIVERY_REPORT_CONFIG,
+    add_notification_delivery_reports,
+    get_notification_delivery_reports_config,
+    get_notification_delivery_reports_status,
+    AddNotificationDeliveryReports,
+    Add_notification_delivery_reports,
+)
+
+AddNotificationDeliveryReportsTask = add_notification_delivery_reports_task
+Add_notification_delivery_reports_task = add_notification_delivery_reports_task
+
+
 
 
 
