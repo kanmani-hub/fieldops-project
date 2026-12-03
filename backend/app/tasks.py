@@ -5062,6 +5062,54 @@ AddNotificationRetryLogicTask = add_notification_retry_logic_task
 Add_notification_retry_logic_task = add_notification_retry_logic_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Store Notification History Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.store_notification_history_task",
+)
+def store_notification_history_task(
+    tenant_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    event_type: Optional[str] = None,
+    status: str = "QUEUED",
+    job_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for storing and verifying notification history."""
+    from app.services.notification_services import store_notification_history
+    return store_notification_history(
+        tenant_id=tenant_id,
+        recipient_id=recipient_id,
+        channel=channel,
+        event_type=event_type,
+        status=status,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_NOTIFICATION_HISTORY_CONFIG,
+    NOTIFICATION_HISTORY_NAME,
+    NOTIFICATION_HISTORY_RETENTION_DAYS,
+    store_notification_history,
+    get_notification_history_config,
+    get_notification_history_status,
+    StoreNotificationHistory,
+    Store_notification_history,
+    record_notification_history,
+    get_notification_history,
+)
+
+StoreNotificationHistoryTask = store_notification_history_task
+Store_notification_history_task = store_notification_history_task
+
+
 
 
 

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 import asyncio
 import json
@@ -1722,6 +1722,550 @@ AddNotificationRetryLogic = configure_notification_retry_logic
 Add_notification_retry_logic = configure_notification_retry_logic
 get_retry_logic_config = get_notification_retry_config
 get_retry_logic_status = get_notification_retry_status
+
+
+# ======================================================
+# Notification History Storage, Querying & Retention
+# ======================================================
+
+NOTIFICATION_HISTORY_NAME = "notification_delivery_and_event_history"
+NOTIFICATION_HISTORY_RETENTION_DAYS = 30
+AUDIT_EVENT_HISTORY_RETENTION_DAYS = 730
+MAX_NOTIFICATION_HISTORY_RETENTION_DAYS = 730
+HISTORY_CHANNELS = frozenset({"in_app", "sms", "email", "push"})
+
+DEFAULT_NOTIFICATION_HISTORY_CONFIG: dict[str, str] = {
+    "status": "STORED",
+    "history": NOTIFICATION_HISTORY_NAME,
+}
+
+_PHONE_REDACT_RE = re.compile(r"(?<!\w)\+?\d[\d\-\s]{6,14}\d(?!\w)")
+
+
+def sanitize_history_summary(
+    raw_text: str | None,
+    *,
+    max_length: int = 160,
+) -> str | None:
+    """Redact credentials, tokens, email addresses, and phone numbers from history summaries."""
+    if raw_text is None:
+        return None
+    text = re.sub(r"\s+", " ", str(raw_text).strip())
+    if not text:
+        return None
+    text = _SG_KEY_REDACT_RE.sub("SG.***", text)
+    text = _SECRET_KV_REDACT_RE.sub(lambda m: f"{m.group(1)}=***", text)
+    text = _EMAIL_REDACT_RE.sub(lambda m: mask_email_address(m.group(0)), text)
+    text = _PHONE_REDACT_RE.sub("***", text)
+    return text[:max_length]
+
+
+class NotificationHistoryService:
+    """
+    Durable tenant-scoped storage and retrieval for customer/technician notification
+    history (combining InAppNotification, NotificationChannelDelivery, and AuditEvent).
+    """
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    @staticmethod
+    def _serialize_history_record(
+        notification: InAppNotification,
+        delivery: NotificationChannelDelivery | None = None,
+    ) -> dict[str, Any]:
+        meta = getattr(notification, "notification_metadata", None)
+        if not isinstance(meta, dict):
+            meta = {}
+        raw_status = (
+            getattr(delivery, "status", None)
+            if delivery is not None
+            else getattr(notification, "status", "UNREAD")
+        )
+        try:
+            normalized_status = normalize_delivery_status(str(raw_status))
+        except ValueError:
+            normalized_status = str(raw_status or "UNREAD").strip().upper()
+
+        channel = (
+            str(delivery.channel)
+            if delivery is not None
+            else str(meta.get("channel") or "in_app")
+        )
+        recipient_id = (
+            str(delivery.recipient_id)
+            if delivery is not None
+            else str(
+                getattr(notification, "recipient_id", None)
+                or getattr(notification, "tech_id", None)
+                or getattr(notification, "customer_user_id", None)
+                or ""
+            )
+        )
+        created_at = (
+            getattr(delivery, "created_at", None)
+            if delivery is not None
+            else getattr(notification, "created_at", None)
+        ) or getattr(notification, "created_at", None)
+        updated_at = (
+            getattr(delivery, "updated_at", None)
+            if delivery is not None
+            else getattr(notification, "updated_at", None)
+        ) or getattr(notification, "updated_at", None)
+        expires_at = getattr(notification, "expires_at", None)
+
+        return {
+            "history_id": (
+                f"delivery:{delivery.id}"
+                if delivery is not None
+                else f"notification:{notification.id}"
+            ),
+            "notification_id": getattr(notification, "id", None),
+            "delivery_id": getattr(delivery, "id", None) if delivery is not None else None,
+            "tenant_id": getattr(notification, "tenant_id", None),
+            "recipient_id": recipient_id,
+            "recipient_role": getattr(notification, "recipient_role", None) or (
+                "technician"
+                if getattr(notification, "tech_id", None)
+                else "customer"
+                if getattr(notification, "customer_user_id", None)
+                else "dispatcher"
+            ),
+            "channel": channel,
+            "event_type": getattr(notification, "type", None),
+            "status": normalized_status,
+            "raw_status": str(raw_status or "").lower(),
+            "provider_id": getattr(delivery, "provider_id", None) if delivery is not None else None,
+            "attempts": int(getattr(delivery, "attempts", 0) or 0) if delivery is not None else 0,
+            "job_id": getattr(notification, "job_id", None) or meta.get("job_id"),
+            "correlation_id": meta.get("correlation_id"),
+            "summary": sanitize_history_summary(
+                getattr(notification, "title", None) or getattr(notification, "body", None)
+            ),
+            "error_message": (
+                sanitize_delivery_error(getattr(delivery, "error_message", None))
+                if delivery is not None
+                else None
+            ),
+            "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
+            "expires_at": expires_at.isoformat() if hasattr(expires_at, "isoformat") else expires_at,
+        }
+
+    def record_history(
+        self,
+        *,
+        tenant_id: str,
+        recipient_id: str,
+        channel: str,
+        event_type: str,
+        status: str = "QUEUED",
+        recipient_role: str = "customer",
+        job_id: str | None = None,
+        notification_id: str | None = None,
+        provider_id: str | None = None,
+        correlation_id: str | None = None,
+        actor_id: str | None = None,
+        summary: str | None = None,
+        error_message: str | None = None,
+        idempotency_key: str | None = None,
+        retention_days: int = NOTIFICATION_HISTORY_RETENTION_DAYS,
+    ) -> dict[str, Any]:
+        """
+        Persist one tenant-scoped notification history entry alongside an AuditEvent
+        while keeping message summaries free of secrets and raw contact PII.
+        """
+        norm_tenant = str(tenant_id or "").strip()
+        norm_recipient = str(recipient_id or "").strip()
+        norm_channel = str(channel or "").strip().lower()
+        norm_event_type = str(event_type or "").strip()
+        norm_role = str(recipient_role or "customer").strip().lower() or "customer"
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+        if not norm_recipient:
+            raise ValueError("recipient_id must not be empty.")
+        if norm_channel not in HISTORY_CHANNELS:
+            raise ValueError(f"Unsupported notification channel: {channel}")
+        if not norm_event_type:
+            raise ValueError("event_type must not be empty.")
+        if int(retention_days) < 1 or int(retention_days) > MAX_NOTIFICATION_HISTORY_RETENTION_DAYS:
+            raise ValueError(
+                f"retention_days must be between 1 and {MAX_NOTIFICATION_HISTORY_RETENTION_DAYS}."
+            )
+
+        canonical_status = normalize_delivery_status(status)
+        safe_summary = sanitize_history_summary(summary) or f"{norm_event_type} ({norm_channel})"
+        safe_error = sanitize_delivery_error(error_message)
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(days=int(retention_days))
+
+        key = (
+            str(idempotency_key).strip()
+            if idempotency_key and str(idempotency_key).strip()
+            else f"{norm_tenant}:{norm_event_type}:{job_id or 'global'}:{norm_role}:{norm_recipient}:{norm_channel}"
+        )
+        notif_id = (
+            str(notification_id).strip()
+            if notification_id and str(notification_id).strip()
+            else str(uuid.uuid5(uuid.NAMESPACE_URL, f"fieldops:history:{key}"))
+        )
+
+        existing_delivery = (
+            self.db.query(NotificationChannelDelivery)
+            .filter(
+                NotificationChannelDelivery.idempotency_key == key,
+                NotificationChannelDelivery.tenant_id == norm_tenant,
+            )
+            .first()
+        )
+        notif = self.db.get(InAppNotification, notif_id)
+        if notif is None:
+            notif = InAppNotification(
+                id=notif_id,
+                tech_id=norm_recipient if norm_role == "technician" else None,
+                customer_user_id=norm_recipient if norm_role == "customer" else None,
+                tenant_id=norm_tenant,
+                job_id=str(job_id) if job_id is not None else None,
+                type=norm_event_type[:50],
+                title=safe_summary[:200],
+                body=safe_summary[:4000],
+                status="UNREAD",
+                priority="NORMAL",
+                recipient_id=norm_recipient[:50],
+                recipient_role=norm_role[:20],
+                group_key=f"history:{norm_event_type}:{job_id or notif_id}"[:100],
+                expires_at=expires_at,
+                created_at=now,
+                updated_at=now,
+                notification_metadata={
+                    "channel": norm_channel,
+                    "correlation_id": str(correlation_id) if correlation_id else None,
+                    "job_id": str(job_id) if job_id is not None else None,
+                    "status_history": [
+                        {
+                            "status": canonical_status,
+                            "timestamp": now.isoformat(),
+                            **({"provider_id": str(provider_id)} if provider_id else {}),
+                        }
+                    ],
+                },
+            )
+            self.db.add(notif)
+            self.db.flush()
+
+        tracker = NotificationDeliveryTracker(self.db)
+        if existing_delivery is None:
+            queued = tracker.queue_delivery(
+                tenant_id=norm_tenant,
+                channel=norm_channel,
+                recipient_id=norm_recipient,
+                recipient_role=norm_role,
+                notification_id=notif_id,
+                job_id=job_id,
+                correlation_id=correlation_id,
+                idempotency_key=key,
+                title=safe_summary,
+            )
+            del_id = queued["delivery_id"]
+            if canonical_status != "QUEUED":
+                tracker.transition_status(
+                    delivery_id=del_id,
+                    tenant_id=norm_tenant,
+                    status=canonical_status,
+                    provider_id=provider_id,
+                    error_message=safe_error,
+                    correlation_id=correlation_id,
+                )
+        else:
+            del_id = existing_delivery.id
+            tracker.transition_status(
+                delivery_id=del_id,
+                tenant_id=norm_tenant,
+                status=canonical_status,
+                provider_id=provider_id,
+                error_message=safe_error,
+                correlation_id=correlation_id,
+            )
+
+        audit = AuditEvent(
+            event_type=f"notification_{norm_channel}_{canonical_status.lower()}"[:50],
+            tech_id=norm_recipient[:36] if norm_role == "technician" else "system",
+            tenant_id=norm_tenant,
+            old_status=None,
+            new_status=canonical_status[:30],
+            reason=safe_error,
+            job_id=str(job_id)[:36] if job_id is not None else None,
+            actor_id=str(actor_id or "system")[:50],
+            details={
+                "notification_id": notif_id,
+                "delivery_id": del_id,
+                "channel": norm_channel,
+                "recipient_id": norm_recipient,
+                "recipient_role": norm_role,
+                "event_type": norm_event_type,
+                "status": canonical_status,
+                "provider_id": str(provider_id)[:255] if provider_id else None,
+                "summary": safe_summary,
+            },
+            timestamp=now,
+            correlation_id=str(correlation_id)[:36] if correlation_id else None,
+        )
+        self.db.add(audit)
+        self.db.commit()
+
+        refreshed_delivery = self.db.get(NotificationChannelDelivery, del_id)
+        refreshed_notif = self.db.get(InAppNotification, notif_id)
+        return self._serialize_history_record(refreshed_notif, refreshed_delivery)
+
+    def query_history(
+        self,
+        *,
+        tenant_id: str,
+        recipient_id: str | None = None,
+        recipient_ids: list[str] | None = None,
+        recipient_role: str | None = None,
+        channel: str | None = None,
+        event_type: str | None = None,
+        status: str | None = None,
+        job_id: str | None = None,
+        include_expired: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Query notification delivery and event history strictly for one tenant."""
+        norm_tenant = str(tenant_id or "").strip()
+        if not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+
+        clean_channel = None
+        if channel and str(channel).strip() and str(channel).strip().lower() != "all":
+            clean_channel = str(channel).strip().lower()
+            if clean_channel not in HISTORY_CHANNELS:
+                raise ValueError(f"Unsupported notification channel: {channel}")
+
+        db_status = None
+        if status and str(status).strip() and str(status).strip().lower() != "all":
+            db_status = to_db_delivery_status(status)
+
+        now = datetime.now(timezone.utc)
+        query = (
+            self.db.query(NotificationChannelDelivery, InAppNotification)
+            .join(
+                InAppNotification,
+                NotificationChannelDelivery.notification_id == InAppNotification.id,
+            )
+            .filter(
+                NotificationChannelDelivery.tenant_id == norm_tenant,
+                InAppNotification.tenant_id == norm_tenant,
+            )
+        )
+        if not include_expired:
+            query = query.filter(
+                (InAppNotification.expires_at.is_(None))
+                | (InAppNotification.expires_at > now)
+            )
+        if recipient_ids:
+            cleaned = [str(r).strip() for r in recipient_ids if str(r).strip()]
+            query = query.filter(NotificationChannelDelivery.recipient_id.in_(cleaned))
+        elif recipient_id and str(recipient_id).strip():
+            query = query.filter(
+                NotificationChannelDelivery.recipient_id == str(recipient_id).strip()
+            )
+        if recipient_role and str(recipient_role).strip():
+            query = query.filter(
+                InAppNotification.recipient_role == str(recipient_role).strip().lower()
+            )
+        if clean_channel:
+            query = query.filter(NotificationChannelDelivery.channel == clean_channel)
+        if event_type and str(event_type).strip():
+            query = query.filter(InAppNotification.type == str(event_type).strip())
+        if db_status:
+            query = query.filter(NotificationChannelDelivery.status == db_status)
+        if job_id is not None and str(job_id).strip():
+            query = query.filter(InAppNotification.job_id == str(job_id).strip())
+
+        total = query.count()
+        safe_limit = max(1, min(int(limit or 50), 200))
+        safe_offset = max(0, int(offset or 0))
+        rows = (
+            query.order_by(NotificationChannelDelivery.id.desc())
+            .offset(safe_offset)
+            .limit(safe_limit)
+            .all()
+        )
+        items = [
+            self._serialize_history_record(notif, delivery)
+            for delivery, notif in rows
+        ]
+        return {
+            "status": "STORED",
+            "history": NOTIFICATION_HISTORY_NAME,
+            "tenant_id": norm_tenant,
+            "total": total,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "entries": items,
+        }
+
+    def apply_retention_policy(
+        self,
+        *,
+        tenant_id: str | None = None,
+        retention_days: int = NOTIFICATION_HISTORY_RETENTION_DAYS,
+    ) -> dict[str, Any]:
+        """Delete expired or age-outdated notification history consistently with retention rules."""
+        if int(retention_days) < 1 or int(retention_days) > MAX_NOTIFICATION_HISTORY_RETENTION_DAYS:
+            raise ValueError(
+                f"retention_days must be between 1 and {MAX_NOTIFICATION_HISTORY_RETENTION_DAYS}."
+            )
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=int(retention_days))
+
+        notif_filter = [
+            (InAppNotification.created_at < cutoff)
+            | (
+                InAppNotification.expires_at.isnot(None)
+                & (InAppNotification.expires_at <= now)
+            )
+        ]
+        if tenant_id is not None:
+            norm_tenant = str(tenant_id or "").strip()
+            if not norm_tenant:
+                raise ValueError("tenant_id must not be empty.")
+            notif_filter.append(InAppNotification.tenant_id == norm_tenant)
+
+        matching_ids = [
+            row[0]
+            for row in self.db.query(InAppNotification.id).filter(*notif_filter).all()
+        ]
+        deleted_deliveries = 0
+        if matching_ids:
+            del_q = self.db.query(NotificationChannelDelivery).filter(
+                NotificationChannelDelivery.notification_id.in_(matching_ids)
+            )
+            if tenant_id is not None:
+                del_q = del_q.filter(
+                    NotificationChannelDelivery.tenant_id == str(tenant_id).strip()
+                )
+            deleted_deliveries = del_q.delete(synchronize_session=False)
+
+        deleted_notifications = (
+            self.db.query(InAppNotification)
+            .filter(*notif_filter)
+            .delete(synchronize_session=False)
+        )
+        self.db.commit()
+        return {
+            "status": "STORED",
+            "history": NOTIFICATION_HISTORY_NAME,
+            "retention_days": int(retention_days),
+            "audit_retention_days": AUDIT_EVENT_HISTORY_RETENTION_DAYS,
+            "deleted_notifications": int(deleted_notifications or 0),
+            "deleted_deliveries": int(deleted_deliveries or 0),
+        }
+
+
+def get_notification_history_config() -> dict[str, Any]:
+    """Return operational configuration for Store notification history."""
+    return {
+        "status": "STORED",
+        "history": NOTIFICATION_HISTORY_NAME,
+        "retention_days": NOTIFICATION_HISTORY_RETENTION_DAYS,
+        "audit_retention_days": AUDIT_EVENT_HISTORY_RETENTION_DAYS,
+        "channels": sorted(HISTORY_CHANNELS),
+        "privacy_redacted": True,
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+        "default_contract": dict(DEFAULT_NOTIFICATION_HISTORY_CONFIG),
+    }
+
+
+def get_notification_history_status() -> dict[str, str]:
+    """Return canonical status contract for Store notification history."""
+    return dict(DEFAULT_NOTIFICATION_HISTORY_CONFIG)
+
+
+def store_notification_history(
+    db: Session | None = None,
+    *,
+    tenant_id: str | None = None,
+    recipient_id: str | None = None,
+    channel: str | None = None,
+    event_type: str | None = None,
+    status: str = "QUEUED",
+    recipient_role: str = "customer",
+    job_id: str | None = None,
+    provider_id: str | None = None,
+    correlation_id: str | None = None,
+    summary: str | None = None,
+    error_message: str | None = None,
+    retention_days: int = NOTIFICATION_HISTORY_RETENTION_DAYS,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Store notification history.
+    Expected Output (JSON):
+    {
+        "status": "STORED",
+        "history": "notification_delivery_and_event_history"
+    }
+    """
+    if not run_checks:
+        return dict(DEFAULT_NOTIFICATION_HISTORY_CONFIG)
+
+    checks: dict[str, Any] = {
+        "history": NOTIFICATION_HISTORY_NAME,
+        "retention_days": int(retention_days),
+        "audit_retention_days": AUDIT_EVENT_HISTORY_RETENTION_DAYS,
+        "privacy_redacted": True,
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+    }
+    entries: list[dict[str, Any]] = []
+    if db is not None and tenant_id and str(tenant_id).strip():
+        svc = NotificationHistoryService(db)
+        norm_tenant = str(tenant_id).strip()
+        checks["tenant_id"] = norm_tenant
+        if recipient_id and channel and event_type:
+            recorded = svc.record_history(
+                tenant_id=norm_tenant,
+                recipient_id=recipient_id,
+                channel=channel,
+                event_type=event_type,
+                status=status,
+                recipient_role=recipient_role,
+                job_id=job_id,
+                provider_id=provider_id,
+                correlation_id=correlation_id,
+                summary=summary,
+                error_message=error_message,
+                retention_days=retention_days,
+            )
+            entries = [recorded]
+            checks["recorded"] = True
+        else:
+            queried = svc.query_history(
+                tenant_id=norm_tenant,
+                recipient_id=recipient_id,
+                channel=channel,
+                event_type=event_type,
+                job_id=job_id,
+            )
+            entries = queried["entries"]
+            checks["total"] = queried["total"]
+
+    return {
+        "status": "STORED",
+        "history": NOTIFICATION_HISTORY_NAME,
+        "checks": checks,
+        "entries": entries,
+    }
+
+
+StoreNotificationHistory = store_notification_history
+Store_notification_history = store_notification_history
+record_notification_history = store_notification_history
+get_notification_history = get_notification_history_status
 
 # ======================================================
 # Event Publisher

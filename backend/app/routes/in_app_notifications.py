@@ -19,6 +19,13 @@ from ..schemas import (
     PaginatedNotificationsResponse,
     BatchReadRequest,
 )
+from ..services.notification_services import (
+    NOTIFICATION_HISTORY_RETENTION_DAYS,
+    NotificationHistoryService,
+    get_notification_history_config,
+    get_notification_history_status,
+    store_notification_history,
+)
 
 router = APIRouter(
     tags=["In-App Notifications"]
@@ -549,16 +556,146 @@ async def cleanup_notifications(
     ),
     db: Session = Depends(get_db),
 ):
-    threshold = (
-        datetime.now(timezone.utc)
-        - timedelta(days=30)
+    tenant_scope = (
+        None
+        if getattr(current_user, "is_super_admin", False)
+        else str(current_user.tenant_id)
     )
-
-    db.query(InAppNotification).filter(
-        InAppNotification.created_at < threshold
-    ).delete(
-        synchronize_session=False
+    NotificationHistoryService(db).apply_retention_policy(
+        tenant_id=tenant_scope,
+        retention_days=NOTIFICATION_HISTORY_RETENTION_DAYS,
     )
-
-    db.commit()
     return None
+
+
+@router.get("/notifications/history/status")
+async def get_notification_history_status_endpoint(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return canonical status contract for Store notification history."""
+    _ = current_user
+    return get_notification_history_status()
+
+
+@router.get("/notifications/history/config")
+async def get_notification_history_config_endpoint(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return notification history storage, privacy, and retention configuration."""
+    _ = current_user
+    return get_notification_history_config()
+
+
+@router.get("/notifications/history")
+async def get_notification_history_endpoint(
+    channel: str = Query("all", pattern="^(all|in_app|sms|email|push)$"),
+    event_type: Optional[str] = Query(None, max_length=50),
+    status: Optional[str] = Query(None, max_length=30),
+    job_id: Optional[str] = Query(None, max_length=36),
+    recipient_id: Optional[str] = Query(None, max_length=50),
+    tenant_id: Optional[str] = Query(None, max_length=50),
+    include_expired: bool = Query(False),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List strictly tenant-scoped audited notification history."""
+    if tenant_id and str(tenant_id).strip() != str(current_user.tenant_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot access notification history for another tenant",
+        )
+
+    is_dispatcher_or_admin = has_permission(
+        current_user.role, Permission.JOBS_VIEW_ALL
+    ) or has_permission(current_user.role, Permission.NOTIFICATIONS_MANAGE)
+
+    scoped_recipient_id = recipient_id
+    scoped_recipient_ids: list[str] | None = None
+    if not is_dispatcher_or_admin:
+        if current_user.role == UserRole.TECHNICIAN:
+            scoped_recipient_ids = get_current_user_notification_ids(db, current_user)
+            if recipient_id and recipient_id not in scoped_recipient_ids:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You can only access your own notification history",
+                )
+        else:
+            if recipient_id and str(recipient_id).strip() != str(current_user.user_id):
+                raise HTTPException(
+                    status_code=403,
+                    detail="You can only access your own notification history",
+                )
+            scoped_recipient_id = str(current_user.user_id)
+
+    try:
+        return NotificationHistoryService(db).query_history(
+            tenant_id=str(current_user.tenant_id),
+            recipient_id=scoped_recipient_id,
+            recipient_ids=scoped_recipient_ids,
+            channel=channel,
+            event_type=event_type,
+            status=status,
+            job_id=job_id,
+            include_expired=include_expired,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/notifications/history/store")
+async def post_store_notification_history_endpoint(
+    payload: Optional[dict] = None,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Persist or verify a tenant-scoped notification history entry."""
+    if not (
+        has_permission(current_user.role, Permission.JOBS_VIEW_ALL)
+        or has_permission(current_user.role, Permission.NOTIFICATIONS_MANAGE)
+    ):
+        raise HTTPException(status_code=403, detail="Notification management access required")
+
+    body = payload or {}
+    if body.get("tenant_id") and str(body.get("tenant_id")).strip() != str(current_user.tenant_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot store notification history for another tenant",
+        )
+    try:
+        return store_notification_history(
+            db=db,
+            tenant_id=str(current_user.tenant_id),
+            recipient_id=body.get("recipient_id"),
+            channel=body.get("channel"),
+            event_type=body.get("event_type"),
+            status=body.get("status", "QUEUED"),
+            recipient_role=body.get("recipient_role", "customer"),
+            job_id=body.get("job_id"),
+            provider_id=body.get("provider_id"),
+            correlation_id=body.get("correlation_id"),
+            summary=body.get("summary"),
+            error_message=body.get("error_message"),
+            retention_days=int(body.get("retention_days") or NOTIFICATION_HISTORY_RETENTION_DAYS),
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.delete("/notifications/history/retention")
+async def apply_notification_history_retention_endpoint(
+    retention_days: int = Query(NOTIFICATION_HISTORY_RETENTION_DAYS, ge=1, le=730),
+    current_user: AuthenticatedUser = Depends(
+        require_permission(Permission.NOTIFICATIONS_MANAGE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """Apply notification history retention rules for the current tenant."""
+    return NotificationHistoryService(db).apply_retention_policy(
+        tenant_id=str(current_user.tenant_id),
+        retention_days=retention_days,
+    )
