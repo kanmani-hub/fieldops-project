@@ -94,6 +94,28 @@ class CommunicationIntegrationError(RuntimeError):
     generated through the production communication workflow.
     """
 
+    def __init__(self, message: str, *, failure_category: str | None = None) -> None:
+        super().__init__(message)
+        self.failure_category = failure_category or "provider_failure"
+
+
+def classify_communication_failure(exc: BaseException) -> str:
+    """Classify AI/communication provider errors safely without exposing PII or prompts."""
+    if isinstance(exc, TimeoutError) or type(exc).__name__ in {"TimeoutError", "Timeout"}:
+        return "timeout"
+    status = getattr(exc, "status_code", None)
+    if status is None and getattr(exc, "response", None) is not None:
+        status = getattr(exc.response, "status_code", None)
+    if status in {401, 403}:
+        return "authentication"
+    if status == 429:
+        return "rate_limit"
+    if isinstance(exc, (ValueError, ValidationError)):
+        return "validation_error"
+    if isinstance(exc, (ConnectionError, OSError)):
+        return "network_error"
+    return "provider_server_error"
+
 
 # ==========================================================
 # Integration Adapter
@@ -202,13 +224,20 @@ class CommunicationIntegration:
             raise
 
         except Exception as exc:
+            category = classify_communication_failure(exc)
             logger.warning(
-                "Production communication integration failed.",
+                "Production communication integration failed: category=%s tenant_id=%s job_id=%s channel=%s correlation_id=%s",
+                category,
+                tenant_id,
+                getattr(event, "job_id", None),
+                channel,
+                correlation_id_ctx.get(),
                 exc_info=False,
             )
 
             raise CommunicationIntegrationError(
-                "Safe communication could not be generated."
+                "Safe communication could not be generated.",
+                failure_category=category,
             ) from exc
 
     # ======================================================

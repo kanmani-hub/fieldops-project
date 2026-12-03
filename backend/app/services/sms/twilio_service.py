@@ -30,6 +30,26 @@ def is_transient_twilio_error(exc: BaseException) -> bool:
         return exc.status in TWILIO_TRANSIENT_STATUS_CODES
     return False
 
+
+def classify_twilio_error(exc: BaseException) -> dict[str, Any]:
+    """Classify Twilio/network failures without exposing secrets or PII."""
+    if isinstance(exc, TimeoutError):
+        return {"category": "timeout", "retryable": True, "status_code": 503}
+    if isinstance(exc, (ConnectionError, OSError)):
+        return {"category": "network_error", "retryable": True, "status_code": 503}
+    if isinstance(exc, TwilioRestException):
+        status = getattr(exc, "status", None)
+        if status in (401, 403):
+            return {"category": "authentication", "retryable": False, "status_code": status}
+        if status == 429:
+            return {"category": "rate_limit", "retryable": True, "status_code": 429}
+        if status in (400, 404):
+            return {"category": "permanent_recipient", "retryable": False, "status_code": status}
+        if status and status >= 500:
+            return {"category": "provider_server_error", "retryable": True, "status_code": status}
+        return {"category": "permanent_recipient", "retryable": False, "status_code": status}
+    return {"category": "provider_server_error", "retryable": False, "status_code": 500}
+
 DEFAULT_TWILIO_SMS_VERIFICATION_CONFIG: dict[str, str] = {
     "status": "VERIFIED",
     "provider": "Twilio",

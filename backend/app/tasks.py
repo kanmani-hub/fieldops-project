@@ -5197,6 +5197,61 @@ AddTechnicianNotificationPreferencesTask = add_technician_notification_preferenc
 Add_technician_notification_preferences_task = add_technician_notification_preferences_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Handle Provider Failures Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.handle_provider_failures_task",
+)
+def handle_provider_failures_task(
+    provider: Optional[str] = None,
+    channel: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    delivery_id: Optional[int] = None,
+    correlation_id: Optional[str] = None,
+    status_code: Optional[int] = None,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
+    attempt: int = 1,
+    max_retries: int = 3,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for classifying and handling notification provider failures."""
+    from app.services.notification_services import handle_provider_failures
+    return handle_provider_failures(
+        provider=provider,
+        channel=channel,
+        tenant_id=tenant_id,
+        job_id=job_id,
+        recipient_id=recipient_id,
+        delivery_id=delivery_id,
+        correlation_id=correlation_id,
+        status_code=status_code,
+        error_code=error_code,
+        error_message=error_message,
+        attempt=attempt,
+        max_retries=max_retries,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_PROVIDER_FAILURE_CONFIG,
+    handle_provider_failures,
+    handle_provider_failure,
+    get_provider_failure_config,
+    get_provider_failure_status,
+    HandleProviderFailures,
+    Handle_provider_failures,
+)
+
+HandleProviderFailuresTask = handle_provider_failures_task
+Handle_provider_failures_task = handle_provider_failures_task
+
+
 
 
 

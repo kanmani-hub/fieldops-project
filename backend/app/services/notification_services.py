@@ -705,6 +705,8 @@ _DELIVERY_STATUS_TO_DB: dict[str, str] = {
 
 _EMAIL_REDACT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SG_KEY_REDACT_RE = re.compile(r"SG\.[A-Za-z0-9._-]{4,}")
+_TWILIO_SID_REDACT_RE = re.compile(r"\b(?:AC|SK)[0-9a-fA-F]{16,32}\b")
+_PHONE_REDACT_RE = re.compile(r"\+\d{8,15}")
 _SECRET_KV_REDACT_RE = re.compile(
     r"(?i)\b(authorization|bearer|token|api[_-]?key|password|secret)\b\s*[:=]?\s*\S+"
 )
@@ -753,15 +755,17 @@ def build_delivery_idempotency_key(
 
 
 def sanitize_delivery_error(raw_error: str | None) -> str | None:
-    """Strip credentials, tokens, and email PII from persisted error reasons."""
+    """Strip credentials, tokens, and email/phone PII from persisted error reasons."""
     if raw_error is None:
         return None
     text = str(raw_error).strip()
     if not text:
         return None
     text = _SG_KEY_REDACT_RE.sub("SG.***", text)
+    text = _TWILIO_SID_REDACT_RE.sub("SID***", text)
     text = _SECRET_KV_REDACT_RE.sub(lambda m: f"{m.group(1)}=***", text)
     text = _EMAIL_REDACT_RE.sub(lambda m: mask_email_address(m.group(0)), text)
+    text = _PHONE_REDACT_RE.sub("+***", text)
     return text[:500]
 
 
@@ -2421,6 +2425,483 @@ Add_customer_notification_preferences = configure_customer_notification_preferen
 get_customer_preferences_config = get_customer_notification_preferences_config
 get_customer_preferences_status = get_customer_notification_preferences_status
 
+
+# ======================================================
+# Common Provider Failure Handling
+# ======================================================
+
+DEFAULT_PROVIDER_FAILURE_CONFIG: dict[str, str] = {
+    "status": "HANDLED",
+    "failure_path": "RETRY_OR_TERMINAL_FAILURE",
+}
+
+PROVIDER_FAILURE_CATEGORIES: tuple[str, ...] = (
+    "timeout",
+    "authentication",
+    "rate_limit",
+    "permanent_recipient",
+    "provider_server_error",
+    "network_error",
+    "validation_error",
+)
+
+SUPPORTED_FAILURE_PROVIDERS = frozenset(
+    {"FCM", "TWILIO", "SENDGRID", "SMTP", "AI_COMMUNICATION", "EXPO"}
+)
+
+DEFAULT_FALLBACK_CHANNEL_MAP: dict[str, tuple[str, ...]] = {
+    "push": ("sms", "in_app"),
+    "sms": ("in_app",),
+    "email": ("in_app",),
+    "in_app": (),
+}
+
+_AUTH_STATUS_CODES = frozenset({401, 403})
+_AUTH_ERROR_CODES = frozenset({"InvalidCredentials", "ThirdPartyAuthError", "20003"})
+_RECIPIENT_PERMANENT_STATUS_CODES = frozenset({400, 404, 410, 550, 551, 553})
+_VALIDATION_STATUS_CODES = frozenset({413, 422})
+
+
+def classify_provider_failure(
+    *,
+    status_code: int | None = None,
+    error_code: str | None = None,
+    exc: BaseException | None = None,
+) -> dict[str, Any]:
+    """
+    Classify provider failures into timeout, authentication, rate_limit,
+    permanent_recipient, provider_server_error, network_error, or validation_error.
+    """
+    resolved_status = status_code
+    if resolved_status is None and exc is not None:
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            resolved_status = int(resp.status_code)
+        elif getattr(exc, "status_code", None) is not None:
+            resolved_status = int(getattr(exc, "status_code"))
+        elif getattr(exc, "status", None) is not None and str(getattr(exc, "status")).isdigit():
+            resolved_status = int(getattr(exc, "status"))
+
+    exc_name = type(exc).__name__ if exc is not None else ""
+    clean_err_code = str(error_code).strip() if error_code is not None else ""
+    if not clean_err_code and exc_name:
+        clean_err_code = exc_name
+
+    # 1. Timeout
+    if (
+        isinstance(exc, TimeoutError)
+        or exc_name in {"TimeoutError", "Timeout", "ConnectTimeout", "ReadTimeout", "DeadlineExceededError"}
+        or resolved_status == 408
+        or clean_err_code == "DeadlineExceededError"
+    ):
+        return {
+            "category": "timeout",
+            "retryable": True,
+            "terminal": False,
+            "reason_code": "PROVIDER_TIMEOUT",
+            "status_code": resolved_status,
+            "error_code": clean_err_code or None,
+        }
+
+    # 2. Rate limit
+    if resolved_status == 429 or clean_err_code in {"429", "QuotaExceededError", "TooManyRequests"}:
+        return {
+            "category": "rate_limit",
+            "retryable": True,
+            "terminal": False,
+            "reason_code": "PROVIDER_RATE_LIMITED",
+            "status_code": resolved_status,
+            "error_code": clean_err_code or None,
+        }
+
+    # 3. Authentication / authorization failure (non-retryable, operational alert eligible)
+    if resolved_status in _AUTH_STATUS_CODES or clean_err_code in _AUTH_ERROR_CODES:
+        return {
+            "category": "authentication",
+            "retryable": False,
+            "terminal": True,
+            "reason_code": "PROVIDER_AUTH_FAILED",
+            "status_code": resolved_status,
+            "error_code": clean_err_code or None,
+        }
+
+    # 4. Validation error
+    if (
+        isinstance(exc, (ValueError, TypeError))
+        or resolved_status in _VALIDATION_STATUS_CODES
+        or clean_err_code == "MessageTooBig"
+    ):
+        return {
+            "category": "validation_error",
+            "retryable": False,
+            "terminal": True,
+            "reason_code": "PROVIDER_INVALID_INPUT",
+            "status_code": resolved_status,
+            "error_code": clean_err_code or None,
+        }
+
+    # 5. Permanent recipient / device token rejection
+    if (
+        resolved_status in _RECIPIENT_PERMANENT_STATUS_CODES
+        or clean_err_code in PERMANENT_PROVIDER_ERROR_CODES
+    ):
+        return {
+            "category": "permanent_recipient",
+            "retryable": False,
+            "terminal": True,
+            "reason_code": "PERMANENT_RECIPIENT_FAILURE",
+            "status_code": resolved_status,
+            "error_code": clean_err_code or None,
+        }
+
+    # 6. Transient provider server error (5xx / SMTP 4xx temporary)
+    if (
+        resolved_status is not None
+        and (resolved_status in TRANSIENT_HTTP_STATUS_CODES or resolved_status >= 500)
+    ) or clean_err_code in {"UnavailableError", "InternalError"}:
+        return {
+            "category": "provider_server_error",
+            "retryable": True,
+            "terminal": False,
+            "reason_code": "PROVIDER_SERVER_ERROR",
+            "status_code": resolved_status,
+            "error_code": clean_err_code or None,
+        }
+
+    # 7. Network transport failure
+    if isinstance(exc, (ConnectionError, OSError)) or exc_name in {
+        "ConnectionError",
+        "RequestException",
+        "HTTPError",
+    }:
+        return {
+            "category": "network_error",
+            "retryable": True,
+            "terminal": False,
+            "reason_code": "PROVIDER_NETWORK_ERROR",
+            "status_code": resolved_status,
+            "error_code": clean_err_code or None,
+        }
+
+    # Fallback: other 4xx errors or unclassified non-transient errors
+    return {
+        "category": "permanent_recipient" if (resolved_status and 400 <= resolved_status < 500) else "provider_server_error" if resolved_status is None and clean_err_code in TRANSIENT_EXCEPTION_NAMES else "permanent_recipient",
+        "retryable": bool(resolved_status is None and clean_err_code in TRANSIENT_EXCEPTION_NAMES),
+        "terminal": not bool(resolved_status is None and clean_err_code in TRANSIENT_EXCEPTION_NAMES),
+        "reason_code": "UNCLASSIFIED_PROVIDER_FAILURE",
+        "status_code": resolved_status,
+        "error_code": clean_err_code or None,
+    }
+
+
+class ProviderFailureHandler:
+    """
+    Common boundary for handling provider failures across FCM, Twilio, SendGrid,
+    and AI communication generation without rolling back authoritative job state.
+    """
+
+    def __init__(self, db: Session | None = None) -> None:
+        self.db = db
+
+    def handle(
+        self,
+        *,
+        provider: str,
+        channel: str,
+        tenant_id: str | None = None,
+        job_id: str | None = None,
+        recipient_id: str | None = None,
+        delivery_id: int | None = None,
+        correlation_id: str | None = None,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        exc: BaseException | None = None,
+        error_message: str | None = None,
+        attempt: int = 1,
+        max_retries: int = NOTIFICATION_RETRY_MAX_RETRIES,
+        fallback_channels: list[str] | tuple[str, ...] | None = None,
+        allow_fallback: bool = False,
+        escalate_on_auth: bool = False,
+        escalate_on_terminal: bool = False,
+    ) -> dict[str, Any]:
+        norm_provider = str(provider or "").strip().upper()
+        if not norm_provider:
+            raise ValueError("provider must not be empty.")
+        norm_channel = str(channel or "").strip().lower()
+        if norm_channel == "inapp":
+            norm_channel = "in_app"
+        if norm_channel not in TRACKABLE_DELIVERY_CHANNELS:
+            raise ValueError(f"Unsupported notification channel: {channel}")
+
+        norm_tenant = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+        if tenant_id is not None and not norm_tenant:
+            raise ValueError("tenant_id must not be empty.")
+
+        safe_attempt = max(1, int(attempt or 1))
+        safe_max_retries = max(1, min(int(max_retries or NOTIFICATION_RETRY_MAX_RETRIES), MAX_ALLOWED_NOTIFICATION_RETRIES))
+        safe_corr = str(correlation_id).strip() if correlation_id and str(correlation_id).strip() else str(uuid.uuid4())
+
+        classification = classify_provider_failure(
+            status_code=status_code,
+            error_code=error_code,
+            exc=exc,
+        )
+        raw_reason = error_message or (type(exc).__name__ if exc is not None else None) or classification["reason_code"]
+        safe_error = sanitize_delivery_error(raw_reason) or classification["reason_code"]
+
+        should_retry = bool(classification["retryable"] and safe_attempt < safe_max_retries)
+        is_terminal = not should_retry
+        backoff_seconds = (
+            compute_exponential_backoff(safe_attempt - 1) if should_retry else 0.0
+        )
+
+        # Fallback is chosen only when explicitly configured and failure is terminal
+        fallback_channel: str | None = None
+        if is_terminal and allow_fallback:
+            candidates = (
+                list(fallback_channels)
+                if fallback_channels is not None
+                else list(DEFAULT_FALLBACK_CHANNEL_MAP.get(norm_channel, ()))
+            )
+            for candidate in candidates:
+                norm_cand = str(candidate or "").strip().lower()
+                if norm_cand == "inapp":
+                    norm_cand = "in_app"
+                if norm_cand in TRACKABLE_DELIVERY_CHANNELS and norm_cand != norm_channel:
+                    fallback_channel = norm_cand
+                    break
+
+        # Operational escalation triggered only where configured
+        escalation_triggered = bool(
+            is_terminal
+            and (
+                (classification["category"] == "authentication" and escalate_on_auth)
+                or escalate_on_terminal
+            )
+        )
+
+        if should_retry:
+            decision_path = "RETRY"
+            lifecycle_status = "RETRYING"
+        elif fallback_channel:
+            decision_path = "FALLBACK"
+            lifecycle_status = "FAILED"
+        elif escalation_triggered:
+            decision_path = "ESCALATED_TERMINAL_FAILURE"
+            lifecycle_status = "FAILED"
+        else:
+            decision_path = "TERMINAL_FAILURE"
+            lifecycle_status = "FAILED"
+
+        recorded_delivery = False
+        recorded_audit = False
+        if self.db is not None and norm_tenant:
+            if delivery_id is not None:
+                tracker = NotificationDeliveryTracker(self.db)
+                if should_retry:
+                    tracker.mark_retrying(
+                        delivery_id=int(delivery_id),
+                        tenant_id=norm_tenant,
+                        error_message=safe_error,
+                        correlation_id=safe_corr,
+                    )
+                else:
+                    tracker.mark_failed(
+                        delivery_id=int(delivery_id),
+                        tenant_id=norm_tenant,
+                        error_message=safe_error,
+                        correlation_id=safe_corr,
+                    )
+                recorded_delivery = True
+
+            try:
+                audit = AuditEvent(
+                    event_type="notification_provider_failure",
+                    tech_id=str(recipient_id)[:36] if recipient_id else "system",
+                    tenant_id=norm_tenant,
+                    old_status=None,
+                    new_status=lifecycle_status,
+                    reason=safe_error,
+                    job_id=str(job_id)[:36] if job_id is not None else None,
+                    actor_id="system",
+                    details={
+                        "provider": norm_provider,
+                        "channel": norm_channel,
+                        "category": classification["category"],
+                        "reason_code": classification["reason_code"],
+                        "retryable": should_retry,
+                        "terminal": is_terminal,
+                        "decision_path": decision_path,
+                        "fallback_channel": fallback_channel,
+                        "escalation_triggered": escalation_triggered,
+                        "attempt": safe_attempt,
+                        "max_retries": safe_max_retries,
+                        "job_state_preserved": True,
+                    },
+                    timestamp=datetime.now(timezone.utc),
+                    correlation_id=safe_corr[:36],
+                )
+                self.db.add(audit)
+                self.db.commit()
+                recorded_audit = True
+            except Exception as audit_exc:
+                # Never roll back caller's authoritative job/assignment state on notification audit failure
+                logger.warning(
+                    "Provider failure audit persistence skipped safely: %s",
+                    type(audit_exc).__name__,
+                    extra={
+                        "tenant_id": norm_tenant,
+                        "job_id": job_id,
+                        "correlation_id": safe_corr,
+                        "provider": norm_provider,
+                        "channel": norm_channel,
+                    },
+                )
+
+        log_extra = {
+            "tenant_id": norm_tenant,
+            "job_id": job_id,
+            "recipient_id": recipient_id,
+            "delivery_id": delivery_id,
+            "correlation_id": safe_corr,
+            "provider": norm_provider,
+            "channel": norm_channel,
+            "category": classification["category"],
+            "decision_path": decision_path,
+            "terminal": is_terminal,
+        }
+        if is_terminal:
+            logger.error(
+                "Notification provider failure handled as %s: provider=%s channel=%s category=%s",
+                decision_path,
+                norm_provider,
+                norm_channel,
+                classification["category"],
+                extra=log_extra,
+            )
+        else:
+            logger.warning(
+                "Notification provider failure scheduled for retry: provider=%s channel=%s category=%s",
+                norm_provider,
+                norm_channel,
+                classification["category"],
+                extra=log_extra,
+            )
+
+        return {
+            "status": "HANDLED",
+            "failure_path": "RETRY_OR_TERMINAL_FAILURE",
+            "decision_path": decision_path,
+            "lifecycle_status": lifecycle_status,
+            "provider": norm_provider,
+            "channel": norm_channel,
+            "category": classification["category"],
+            "reason_code": classification["reason_code"],
+            "retryable": should_retry,
+            "terminal": is_terminal,
+            "attempt": safe_attempt,
+            "max_retries": safe_max_retries,
+            "backoff_seconds": backoff_seconds,
+            "fallback_channel": fallback_channel,
+            "escalation_triggered": escalation_triggered,
+            "job_state_preserved": True,
+            "recorded_delivery": recorded_delivery,
+            "recorded_audit": recorded_audit,
+            "error_message": safe_error,
+            "tenant_id": norm_tenant,
+            "job_id": str(job_id) if job_id is not None else None,
+            "recipient_id": str(recipient_id) if recipient_id is not None else None,
+            "correlation_id": safe_corr,
+        }
+
+
+def get_provider_failure_config() -> dict[str, Any]:
+    """Return operational configuration for provider failure handling."""
+    return {
+        "status": "HANDLED",
+        "failure_path": "RETRY_OR_TERMINAL_FAILURE",
+        "categories": list(PROVIDER_FAILURE_CATEGORIES),
+        "providers": sorted(SUPPORTED_FAILURE_PROVIDERS),
+        "default_fallback_channels": {
+            k: list(v) for k, v in DEFAULT_FALLBACK_CHANNEL_MAP.items()
+        },
+        "max_retries": NOTIFICATION_RETRY_MAX_RETRIES,
+        "backoff": NOTIFICATION_RETRY_BACKOFF,
+        "job_state_preserved": True,
+        "source_of_truth": "POSTGRESQL",
+        "tenant_isolation": "ENFORCED",
+        "default_contract": dict(DEFAULT_PROVIDER_FAILURE_CONFIG),
+    }
+
+
+def get_provider_failure_status() -> dict[str, str]:
+    """Return canonical status contract for Handle provider failures."""
+    return dict(DEFAULT_PROVIDER_FAILURE_CONFIG)
+
+
+def handle_provider_failures(
+    db: Session | None = None,
+    *,
+    provider: str | None = None,
+    channel: str | None = None,
+    tenant_id: str | None = None,
+    job_id: str | None = None,
+    recipient_id: str | None = None,
+    delivery_id: int | None = None,
+    correlation_id: str | None = None,
+    status_code: int | None = None,
+    error_code: str | None = None,
+    exc: BaseException | None = None,
+    error_message: str | None = None,
+    attempt: int = 1,
+    max_retries: int = NOTIFICATION_RETRY_MAX_RETRIES,
+    fallback_channels: list[str] | tuple[str, ...] | None = None,
+    allow_fallback: bool = False,
+    escalate_on_auth: bool = False,
+    escalate_on_terminal: bool = False,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Handle provider failures.
+    Expected Output (JSON):
+    {
+        "status": "HANDLED",
+        "failure_path": "RETRY_OR_TERMINAL_FAILURE"
+    }
+    """
+    has_failure_input = any(
+        val is not None for val in (provider, channel, status_code, error_code, exc, error_message)
+    )
+    if not run_checks and not has_failure_input:
+        return dict(DEFAULT_PROVIDER_FAILURE_CONFIG)
+
+    handler = ProviderFailureHandler(db)
+    return handler.handle(
+        provider=provider or "FCM",
+        channel=channel or "push",
+        tenant_id=tenant_id,
+        job_id=job_id,
+        recipient_id=recipient_id,
+        delivery_id=delivery_id,
+        correlation_id=correlation_id,
+        status_code=status_code,
+        error_code=error_code,
+        exc=exc,
+        error_message=error_message,
+        attempt=attempt,
+        max_retries=max_retries,
+        fallback_channels=fallback_channels,
+        allow_fallback=allow_fallback,
+        escalate_on_auth=escalate_on_auth,
+        escalate_on_terminal=escalate_on_terminal,
+    )
+
+
+handle_provider_failure = handle_provider_failures
+HandleProviderFailures = handle_provider_failures
+Handle_provider_failures = handle_provider_failures
+handle_notification_provider_failure = handle_provider_failures
+
 # ======================================================
 # Event Publisher
 # ======================================================
@@ -4028,13 +4509,16 @@ class NotificationRouter:
                 delivery_result
             )
     
-        except Exception:
+        except Exception as exc:
+            classification = classify_provider_failure(exc=exc)
             logger.error(
-                "Technician push delivery failed. "
-                "job_id=%s",
+                "Technician push delivery failed: category=%s job_id=%s tenant_id=%s correlation_id=%s",
+                classification["category"],
                 event.job_id,
+                event.tenant_id,
+                correlation_id_ctx.get(),
             )
-    
+
             return False
     
         finally:

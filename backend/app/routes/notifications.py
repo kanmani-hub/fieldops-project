@@ -95,10 +95,13 @@ from app.services.notification_services import (
     get_delivery_tracking_status,
     get_notification_retry_config,
     get_notification_retry_status,
+    get_provider_failure_config,
+    get_provider_failure_status,
     get_sendgrid_email_verification_config,
     get_sendgrid_email_verification_status,
     get_technician_notification_preferences_config,
     get_technician_notification_preferences_status,
+    handle_provider_failures,
     track_notification_delivery,
     verify_sendgrid_email_integration,
 )
@@ -1833,6 +1836,64 @@ def post_verify_technician_notification_preferences_endpoint(
             new_prefs=body.get("preferences"),
             updated_by=str(body.get("updated_by") or "system"),
             correlation_id=body.get("correlation_id"),
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ==========================================================
+# Provider Failure Handling Endpoints
+# ==========================================================
+
+
+@router.get("/notifications/failures/status")
+def get_provider_failure_status_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return canonical status contract for Handle provider failures."""
+    _ = authorization
+    return get_provider_failure_status()
+
+
+@router.get("/notifications/failures/config")
+def get_provider_failure_config_endpoint(
+    authorization: str = Depends(verify_jwt_token),
+):
+    """Return provider failure classification, fallback, and escalation configuration."""
+    _ = authorization
+    return get_provider_failure_config()
+
+
+@router.post("/notifications/failures/handle")
+def post_handle_provider_failure_endpoint(
+    payload: Optional[dict] = None,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    authorization: str = Depends(verify_jwt_token),
+    db: Session = Depends(get_db),
+):
+    """Classify and record a notification provider failure without altering job state."""
+    _ = authorization
+    body = payload or {}
+    try:
+        return handle_provider_failures(
+            db=db,
+            provider=body.get("provider"),
+            channel=body.get("channel"),
+            tenant_id=x_tenant_id or body.get("tenant_id"),
+            job_id=body.get("job_id"),
+            recipient_id=body.get("recipient_id"),
+            delivery_id=body.get("delivery_id"),
+            correlation_id=body.get("correlation_id"),
+            status_code=body.get("status_code"),
+            error_code=body.get("error_code"),
+            error_message=body.get("error_message"),
+            attempt=int(body.get("attempt") or 1),
+            max_retries=int(body.get("max_retries") or 3),
+            fallback_channels=body.get("fallback_channels"),
+            allow_fallback=bool(body.get("allow_fallback", False)),
+            escalate_on_auth=bool(body.get("escalate_on_auth", False)),
+            escalate_on_terminal=bool(body.get("escalate_on_terminal", False)),
             run_checks=True,
         )
     except ValueError as exc:

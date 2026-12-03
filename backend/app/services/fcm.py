@@ -736,3 +736,33 @@ def get_fcm_verification_status() -> dict[str, str]:
 VerifyFCMIntegration = verify_fcm_integration
 Verify_fcm_integration = verify_fcm_integration
 verify_fcm_status = get_fcm_verification_status
+
+DEFAULT_PROVIDER_FAILURE_CONFIG = {
+    "status": "HANDLED",
+    "failure_path": "RETRY_OR_TERMINAL_FAILURE",
+}
+
+
+def get_fcm_failure_classification(
+    *,
+    status_code: int | None = None,
+    error_code: str | None = None,
+    exc: BaseException | None = None,
+) -> dict[str, Any]:
+    """Classify an FCM/Expo push failure without exposing tokens or secrets."""
+    from .notification_services import classify_provider_failure
+
+    return classify_provider_failure(
+        status_code=status_code,
+        error_code=error_code,
+        exc=exc,
+    )
+
+
+def handle_fcm_provider_failure(**kwargs: Any) -> dict[str, Any]:
+    """Delegate FCM provider failure handling through Notification Services."""
+    from .notification_services import handle_provider_failures
+
+    kwargs.setdefault("provider", "FCM")
+    kwargs.setdefault("channel", "push")
+    return handle_provider_failures(**kwargs)
