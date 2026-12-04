@@ -67,6 +67,10 @@ DEFAULT_TECHNICIAN_ROUTE_DISPLAY_CONFIG: dict[str, Any] = {
         "route_status",
     ],
 }
+DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG: dict[str, str] = {
+    "status": "PROPOSED",
+    "route": "ordered_job_sequence",
+}
 VALID_TRAFFIC_MODELS: frozenset[str] = frozenset({"best_guess", "pessimistic", "optimistic"})
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
@@ -2941,3 +2945,105 @@ def add_technician_route_display(
 
 AddTechnicianRouteDisplay = add_technician_route_display
 Add_technician_route_display = add_technician_route_display
+
+
+def get_multi_job_route_planning_status() -> dict[str, str]:
+    """Return canonical status contract for Add multi-job route planning."""
+    return dict(DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG)
+
+
+def get_multi_job_route_planning_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return runtime configuration and constraint ownership rules for multi-job route planning."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        **dict(DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG),
+        "provider": "Google Maps",
+        "constraints": ["tenant_isolation", "fixed_appointments", "emergency_jobs", "sla_deadlines", "transitions"],
+        "domain_rules_owner": "FieldOpsDomainServices",
+        "mutates_assignments": False,
+        "supported_traffic_models": sorted(VALID_TRAFFIC_MODELS),
+        "fallback": "FallbackETAService",
+        "rate_limit_per_minute": settings["rate_limit_per_minute"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "credentials": creds,
+        "default_contract": dict(DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG),
+    }
+
+
+def add_multi_job_route_planning(
+    *,
+    origin: dict | tuple[float, float] | None = None,
+    jobs: List[dict] | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical synchronous entrypoint / contract for Add multi-job route planning.
+    Expected Output (JSON):
+    {
+        "status": "PROPOSED",
+        "route": "ordered_job_sequence"
+    }
+    """
+    if not run_checks and origin is None and jobs is None:
+        return dict(DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG)
+
+    validated_origin = None
+    if origin is not None:
+        if isinstance(origin, Mapping):
+            validated_origin = validate_coordinates(origin.get("lat"), origin.get("lng"))
+        elif isinstance(origin, (tuple, list)) and len(origin) == 2:
+            validated_origin = validate_coordinates(origin[0], origin[1])
+        else:
+            raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
+
+    validated_jobs = []
+    if jobs is not None:
+        if not isinstance(jobs, list) or not jobs:
+            raise MapsAPIException("INVALID_REQUEST", "jobs must be a non-empty list.")
+        for idx, job in enumerate(jobs):
+            if not isinstance(job, Mapping):
+                raise MapsAPIException("INVALID_REQUEST", "Each job entry must be a mapping.")
+            j_lat, j_lng = validate_coordinates(job.get("lat"), job.get("lng"))
+            validated_jobs.append(
+                {
+                    "job_id": str(job.get("job_id") if job.get("job_id") is not None else idx),
+                    "lat": j_lat,
+                    "lng": j_lng,
+                }
+            )
+
+    if validated_origin is not None and validated_jobs:
+        o_lat, o_lng = validated_origin
+        validated_jobs.sort(
+            key=lambda j: (round(haversine_distance(o_lat, o_lng, j["lat"], j["lng"]), 6), j["job_id"])
+        )
+
+    cfg = get_multi_job_route_planning_config(tenant_id=tenant_id, correlation_id=correlation_id)
+    return {
+        **dict(DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG),
+        "proposed_only": True,
+        "mutations_applied": False,
+        "ordered_job_sequence": validated_jobs,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+AddMultiJobRoutePlanning = add_multi_job_route_planning
+Add_multi_job_route_planning = add_multi_job_route_planning

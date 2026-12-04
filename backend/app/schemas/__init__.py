@@ -1300,5 +1300,72 @@ class JobClosureResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class MultiJobRoutePlanRequest(BaseModel):
+    technician_id: str = Field(..., min_length=1, max_length=64)
+    job_ids: list[int] = Field(..., min_length=1, max_length=50)
+    fixed_job_appointments: Optional[dict[int, datetime]] = None
+    traffic_model: str = "best_guess"
+    allow_fallback: bool = True
+    max_stops: int = Field(default=10, ge=1, le=20)
+
+    @field_validator("technician_id")
+    @classmethod
+    def normalize_tech_id(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("technician_id must be non-empty")
+        return clean
+
+
+class MultiJobRouteStop(BaseModel):
+    sequence: int
+    job_id: int
+    priority: str
+    is_emergency: bool
+    is_fixed_appointment: bool
+    appointment_time: Optional[str] = None
+    sla_deadline: Optional[str] = None
+    sla_breached: bool
+    sla_at_risk_after_arrival: bool
+    priority_tier: int
+    already_assigned: bool
+    transition_from: str
+    transition_distance_km: float
+    transition_duration_minutes: float
+    cumulative_distance_km: float
+    cumulative_duration_minutes: float
+    estimated_arrival: Optional[str] = None
+    traffic_delay_minutes: float
+    selection_rationale: str
+    signal_source: str
+    fallback_used: bool
+
+
+class MultiJobRouteExcludedStop(BaseModel):
+    job_id: int
+    reason: str
+
+
+class MultiJobRoutePlanResponse(BaseModel):
+    status: str
+    route: str
+    proposed_only: bool
+    mutations_applied: bool
+    technician_id: str
+    technician_status: Optional[str] = None
+    total_eligible_jobs: int
+    total_distance_km: float
+    total_duration_minutes: float
+    traffic_model: str
+    fallback_used: bool
+    fallback_reasons: list[str]
+    ordered_job_sequence: list[MultiJobRouteStop]
+    excluded_jobs: list[MultiJobRouteExcludedStop]
+    rationale: dict[str, object]
+    tenant_id: str
+    entity_id: str
+    correlation_id: str
+
+
 
 

@@ -9,6 +9,7 @@ from .. import models
 from ..services.ola_map_client import OlaMapsClient, MapsAPIException
 from .distance import DistanceScoringService
 from .google_maps_client import (
+    DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG,
     DEFAULT_ROUTE_OPTIMIZATION_CONFIG,
     DEFAULT_TECHNICIAN_ROUTE_DISPLAY_CONFIG,
     DEFAULT_TRAFFIC_ETA_CONFIG,
@@ -16,6 +17,8 @@ from .google_maps_client import (
     VALID_TRAFFIC_MODELS,
     GoogleMapsClient,
     MapsAPIException as GoogleMapsAPIException,
+    AddMultiJobRoutePlanning,
+    Add_multi_job_route_planning,
     AddRouteOptimization,
     Add_route_optimization,
     AddTechnicianRouteDisplay,
@@ -24,10 +27,13 @@ from .google_maps_client import (
     Add_traffic_based_eta,
     CalculateTravelTime,
     Calculate_travel_time,
+    add_multi_job_route_planning,
     add_route_optimization,
     add_technician_route_display,
     add_traffic_based_eta,
     calculate_travel_time,
+    get_multi_job_route_planning_config,
+    get_multi_job_route_planning_status,
     get_route_optimization_config,
     get_route_optimization_status,
     get_technician_route_display_config,
@@ -1471,6 +1477,294 @@ class RouteOptimizationService:
             "fallback_reasons": sorted(fallback_reasons),
             "tenant_id": str(job.tenant_id),
             "entity_id": str(job.id),
+            "correlation_id": resolved_corr,
+        }
+
+    @staticmethod
+    def _resolve_fixed_appointment(
+        job: models.Job,
+        fixed_overrides: Optional[dict[int, datetime]] = None,
+    ) -> Optional[datetime]:
+        """Resolve an authoritative fixed appointment timestamp for a job when present."""
+        if fixed_overrides and int(job.id) in fixed_overrides:
+            appt = fixed_overrides[int(job.id)]
+            return appt.replace(tzinfo=timezone.utc) if appt.tzinfo is None else appt.astimezone(timezone.utc)
+        pref_date = getattr(job, "preferred_service_date", None)
+        pref_time = getattr(job, "preferred_service_time", None)
+        if pref_date is not None and pref_time is not None:
+            return datetime.combine(pref_date, pref_time, tzinfo=timezone.utc)
+        return None
+
+    async def plan_multi_job_route(
+        self,
+        *,
+        technician_id: str | int,
+        job_ids: List[int],
+        fixed_job_appointments: Optional[dict[int, datetime]] = None,
+        traffic_model: str = "best_guess",
+        allow_fallback: bool = True,
+        max_stops: int = 10,
+        tenant_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Plan a deterministic multi-job route sequence for one technician using
+        authoritative tenant/availability/capacity/appointment/emergency/SLA constraints
+        and consecutive map transition signals without mutating database state.
+        """
+        try:
+            normalized_model = validate_traffic_model(traffic_model)
+        except GoogleMapsAPIException as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=exc.message) from exc
+
+        if not job_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="At least one job_id is required for multi-job route planning.",
+            )
+
+        resolved_corr = correlation_id or str(uuid.uuid4())
+        tech = self._resolve_technician(technician_id)
+        if not tech:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Technician not found: {technician_id}")
+
+        if tenant_id is not None and str(tech.tenant_id) != str(tenant_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant mismatch or access denied")
+
+        now_utc = datetime.now(timezone.utc)
+        tech_coords = self._resolve_technician_coords(tech, now_utc)
+        if tech_coords is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Technician location coordinates unavailable.",
+            )
+
+        unique_job_ids = list(dict.fromkeys(int(jid) for jid in job_ids))
+        jobs_by_id: dict[int, models.Job] = {}
+        for jid in unique_job_ids:
+            job = self.db.query(models.Job).filter(models.Job.id == jid).first()
+            if not job:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job not found: {jid}")
+            if str(job.tenant_id) != str(tech.tenant_id):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant mismatch or access denied")
+            jobs_by_id[jid] = job
+
+        tech_status_norm = str(getattr(tech, "technician_status", "") or "").strip().upper()
+        current_jobs = max(0, int(getattr(tech, "current_jobs", 0) or 0))
+        max_jobs = min(max(1, int(getattr(tech, "max_jobs", 5) or 5)), 5)
+        remaining_capacity = max(0, max_jobs - current_jobs)
+
+        eligible_jobs: list[models.Job] = []
+        excluded_jobs: list[dict[str, Any]] = []
+        new_unassigned_allocated = 0
+
+        for jid in sorted(unique_job_ids):
+            job = jobs_by_id[jid]
+            job_status = str(getattr(job, "status", "") or "").strip().upper()
+            if job_status in self.TERMINAL_JOB_STATUSES:
+                excluded_jobs.append({"job_id": jid, "reason": "terminal_job_status"})
+                continue
+            if job.assigned_technician_id is not None and int(job.assigned_technician_id) != int(tech.technician_id):
+                excluded_jobs.append({"job_id": jid, "reason": "assigned_to_other_technician"})
+                continue
+
+            is_assigned_to_tech = (
+                job.assigned_technician_id is not None
+                and int(job.assigned_technician_id) == int(tech.technician_id)
+            )
+            if tech_status_norm in self.UNAVAILABLE_STATUSES or (
+                not is_assigned_to_tech and tech_status_norm not in self.ACTIVE_ROUTE_STATUSES
+            ):
+                excluded_jobs.append({"job_id": jid, "reason": "technician_unavailable"})
+                continue
+            if not is_assigned_to_tech:
+                if new_unassigned_allocated >= remaining_capacity:
+                    excluded_jobs.append({"job_id": jid, "reason": "at_max_capacity"})
+                    continue
+                new_unassigned_allocated += 1
+
+            try:
+                validate_coordinates(job.site_latitude, job.site_longitude)
+            except GoogleMapsAPIException:
+                excluded_jobs.append({"job_id": jid, "reason": "missing_or_invalid_job_coordinates"})
+                continue
+
+            if len(eligible_jobs) >= max(1, int(max_stops)):
+                excluded_jobs.append({"job_id": jid, "reason": "max_stops_limit_reached"})
+                continue
+
+            eligible_jobs.append(job)
+
+        ordered_sequence: list[dict[str, Any]] = []
+        fallback_used = False
+        fallback_reasons: set[str] = set()
+        total_distance_km = 0.0
+        total_duration_minutes = 0.0
+        cur_lat, cur_lng = tech_coords
+        prev_label = "technician_origin"
+        remaining = list(eligible_jobs)
+        seq = 1
+        emergency_count = 0
+        fixed_appt_count = 0
+        sla_breached_count = 0
+
+        while remaining:
+            stop_inputs = [
+                {
+                    "stop_id": str(j.id),
+                    "lat": float(j.site_latitude),
+                    "lng": float(j.site_longitude),
+                }
+                for j in remaining
+            ]
+            signals = await self.distance_service.calculate_route_signals(
+                (cur_lat, cur_lng),
+                stop_inputs,
+                self.redis,
+                traffic_model=normalized_model,
+                allow_fallback=allow_fallback,
+                tenant_id=str(tech.tenant_id),
+                entity_id=str(tech.tech_id or tech.technician_id),
+                correlation_id=resolved_corr,
+                maps_client=self.maps,
+            )
+            signals_by_id = {s["stop_id"]: s for s in signals}
+
+            def _multi_job_key(cand: models.Job):
+                base_tier, sla_epoch, prio_rank, is_emg, _ = self._sla_sort_fields(cand, now_utc)
+                appt_dt = self._resolve_fixed_appointment(cand, fixed_job_appointments)
+                is_fixed = appt_dt is not None
+                # Precedence: Tier 0 Emergency -> Tier 1 Fixed Appointment -> Tier 2 Breached/Urgent SLA -> Tier 3 Normal
+                if is_emg:
+                    effective_tier = 0
+                    constraint_ts = sla_epoch
+                elif is_fixed:
+                    effective_tier = 1
+                    constraint_ts = appt_dt.timestamp()
+                elif base_tier <= 1:
+                    effective_tier = 2
+                    constraint_ts = sla_epoch
+                else:
+                    effective_tier = 3
+                    constraint_ts = sla_epoch
+
+                sig = signals_by_id[str(cand.id)]
+                return (
+                    effective_tier,
+                    constraint_ts,
+                    prio_rank,
+                    float(sig["duration_minutes"]),
+                    float(sig["distance_km"]),
+                    int(cand.id),
+                )
+
+            chosen = min(remaining, key=_multi_job_key)
+            chosen_sig = signals_by_id[str(chosen.id)]
+            base_tier, _, _, is_emg, sla_breached = self._sla_sort_fields(chosen, now_utc)
+            appt_dt = self._resolve_fixed_appointment(chosen, fixed_job_appointments)
+            is_fixed = appt_dt is not None
+
+            if chosen_sig.get("fallback_used"):
+                fallback_used = True
+                if chosen_sig.get("fallback_reason"):
+                    fallback_reasons.add(str(chosen_sig["fallback_reason"]))
+
+            leg_dist_km = round(float(chosen_sig["distance_km"]), 2)
+            leg_dur_min = round(float(chosen_sig["duration_minutes"]), 1)
+            total_distance_km = round(total_distance_km + leg_dist_km, 2)
+            total_duration_minutes = round(total_duration_minutes + leg_dur_min, 1)
+            eta_dt = now_utc + timedelta(minutes=total_duration_minutes)
+
+            sla_aware = None
+            if chosen.sla_deadline is not None:
+                sla_aware = (
+                    chosen.sla_deadline.replace(tzinfo=timezone.utc)
+                    if chosen.sla_deadline.tzinfo is None
+                    else chosen.sla_deadline.astimezone(timezone.utc)
+                )
+            sla_at_risk = bool(sla_aware is not None and eta_dt > sla_aware)
+
+            if is_emg:
+                emergency_count += 1
+                eff_tier = 0
+                rationale_text = "Emergency priority dispatch"
+            elif is_fixed:
+                fixed_appt_count += 1
+                eff_tier = 1
+                rationale_text = f"Fixed appointment @ {appt_dt.isoformat().replace('+00:00', 'Z')}"
+            elif base_tier <= 1:
+                eff_tier = 2
+                rationale_text = "Urgent SLA deadline precedence"
+            else:
+                eff_tier = 3
+                rationale_text = "Shortest consecutive transition"
+
+            if sla_breached:
+                sla_breached_count += 1
+
+            ordered_sequence.append(
+                {
+                    "sequence": seq,
+                    "job_id": int(chosen.id),
+                    "priority": str(chosen.priority or "MEDIUM").upper(),
+                    "is_emergency": is_emg,
+                    "is_fixed_appointment": is_fixed,
+                    "appointment_time": appt_dt.isoformat().replace("+00:00", "Z") if appt_dt else None,
+                    "sla_deadline": chosen.sla_deadline.isoformat() if chosen.sla_deadline else None,
+                    "sla_breached": sla_breached,
+                    "sla_at_risk_after_arrival": sla_at_risk,
+                    "priority_tier": eff_tier,
+                    "already_assigned": chosen.assigned_technician_id == tech.technician_id,
+                    "transition_from": prev_label,
+                    "transition_distance_km": leg_dist_km,
+                    "transition_duration_minutes": leg_dur_min,
+                    "cumulative_distance_km": total_distance_km,
+                    "cumulative_duration_minutes": total_duration_minutes,
+                    "estimated_arrival": eta_dt.isoformat().replace("+00:00", "Z"),
+                    "traffic_delay_minutes": float(chosen_sig["traffic_delay_minutes"]),
+                    "selection_rationale": rationale_text,
+                    "signal_source": chosen_sig["source"],
+                    "fallback_used": bool(chosen_sig["fallback_used"]),
+                }
+            )
+            cur_lat = float(chosen.site_latitude)
+            cur_lng = float(chosen.site_longitude)
+            prev_label = f"job:{chosen.id}"
+            remaining.remove(chosen)
+            seq += 1
+
+        if self.redis:
+            try:
+                self.redis.incr("metrics:multi_job_planning_total")
+                if fallback_used:
+                    self.redis.incr("metrics:multi_job_planning_fallback_total")
+            except Exception:
+                pass
+
+        return {
+            **dict(DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG),
+            "proposed_only": True,
+            "mutations_applied": False,
+            "technician_id": str(tech.tech_id or tech.technician_id),
+            "technician_status": tech.technician_status,
+            "total_eligible_jobs": len(ordered_sequence),
+            "total_distance_km": total_distance_km,
+            "total_duration_minutes": total_duration_minutes,
+            "traffic_model": normalized_model,
+            "fallback_used": fallback_used,
+            "fallback_reasons": sorted(fallback_reasons),
+            "ordered_job_sequence": ordered_sequence,
+            "excluded_jobs": excluded_jobs,
+            "rationale": {
+                "ordering_policy": "emergency > fixed_appointment > urgent_sla > consecutive_transition",
+                "emergency_jobs_scheduled": emergency_count,
+                "fixed_appointments_scheduled": fixed_appt_count,
+                "sla_breached_jobs_scheduled": sla_breached_count,
+                "transitions_computed": len(ordered_sequence),
+                "signal_precision": "fallback_estimated" if fallback_used else "traffic_aware",
+            },
+            "tenant_id": str(tech.tenant_id),
+            "entity_id": str(tech.tech_id or tech.technician_id),
             "correlation_id": resolved_corr,
         }
 

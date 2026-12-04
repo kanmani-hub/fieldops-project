@@ -10,9 +10,12 @@ from ..redis_client import get_redis_client
 from .. import schemas
 from app.services.eta_service import ETAService, RouteOptimizationService
 from app.services.google_maps_client import (
+    DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG,
     DEFAULT_ROUTE_OPTIMIZATION_CONFIG,
     GoogleMapsClient,
     MapsAPIException,
+    get_multi_job_route_planning_config,
+    get_multi_job_route_planning_status,
     get_route_optimization_config,
     get_route_optimization_status,
 )
@@ -635,4 +638,95 @@ async def post_planning_route_optimization_propose_route(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail="Provide either (technician_id, job_ids) or job_id.",
     )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Job Route Planning Endpoints (/planning/multi-job-route/*)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/planning/multi-job-route/status",
+    summary="Get Multi-Job Route Planning Status",
+    description="Returns canonical status contract for Add multi-job route planning.",
+)
+def get_planning_multi_job_route_status_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+) -> dict[str, str]:
+    """Return canonical status contract for Add multi-job route planning."""
+    _ = current_user
+    return get_multi_job_route_planning_status()
+
+
+@router.get(
+    "/planning/multi-job-route/config",
+    summary="Get Multi-Job Route Planning Configuration",
+    description="Returns runtime configuration and constraint rules for multi-job route planning.",
+)
+def get_planning_multi_job_route_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+):
+    """Return tenant-scoped configuration for multi-job route planning."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if resolved_tenant_hdr is not None and resolved_tenant_hdr.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_multi_job_route_planning_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
+
+
+@router.post(
+    "/planning/multi-job-route/plan",
+    response_model=schemas.MultiJobRoutePlanResponse,
+    summary="Plan Multi-Job Route",
+    description=(
+        "Plans a deterministic, non-mutating ordered job sequence for a technician "
+        "across multiple eligible same-tenant jobs using travel transitions, fixed appointments, "
+        "emergency priority, and SLA constraints."
+    ),
+)
+async def post_planning_multi_job_route_plan_route(
+    payload: schemas.MultiJobRoutePlanRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Plan an ordered multi-job sequence without mutating assignments."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if resolved_tenant_hdr is not None and resolved_tenant_hdr.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    maps_client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.technician_id,
+        correlation_id=resolved_corr,
+    )
+    service = RouteOptimizationService(db, redis_client, maps_client=maps_client)
+    try:
+        return await service.plan_multi_job_route(
+            technician_id=payload.technician_id,
+            job_ids=payload.job_ids,
+            fixed_job_appointments=payload.fixed_job_appointments,
+            traffic_model=payload.traffic_model,
+            allow_fallback=payload.allow_fallback,
+            max_stops=payload.max_stops,
+            tenant_id=current_user.tenant_id,
+            correlation_id=resolved_corr,
+        )
+    except MapsAPIException as exc:
+        raise _map_route_optimization_exception(exc) from exc
 
