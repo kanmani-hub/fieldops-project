@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import msgpack
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -2761,6 +2761,8 @@ from app.services.google_maps_client import (
     get_google_maps_status,
     get_reverse_geocoding_config,
     get_reverse_geocoding_status,
+    get_technician_route_display_config,
+    get_technician_route_display_status,
     get_traffic_eta_config,
     get_traffic_eta_status,
     get_travel_time_config,
@@ -3400,4 +3402,94 @@ async def post_gps_traffic_eta_route(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail="Provide either (technician_id, job_id) or (origin_lat, origin_lng, dest_lat, dest_lng).",
     )
+
+
+# ---------------------------------------------------------------------------
+# Technician Route Display Endpoints (/api/v1/gps/route-display/*)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/route-display/status",
+    summary="Get GPS Technician Route Display Status",
+    description="Returns canonical status contract for Add technician route display.",
+)
+def get_gps_route_display_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict:
+    """Return canonical contract for Add technician route display."""
+    _ = authorization
+    return get_technician_route_display_status()
+
+
+@router.get(
+    "/route-display/config",
+    summary="Get GPS Technician Route Display Configuration",
+    description="Returns runtime configuration and degraded visibility rules for technician route display.",
+)
+def get_gps_route_display_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return tenant-scoped configuration for technician route display."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_technician_route_display_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.get(
+    "/route-display/{technician_id}",
+    summary="Get Technician Route Display Data via GPS Boundary",
+    description="Exposes authorized current_location, job_site, eta, and route_status for tracking UI.",
+)
+async def get_gps_technician_route_display_route(
+    technician_id: str,
+    job_id: Optional[int] = None,
+    traffic_model: str = "best_guess",
+    allow_fallback: bool = True,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Expose technician route display payload with authorization and degraded fallback visibility."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if resolved_tenant_hdr is not None and resolved_tenant_hdr.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    actor_role_obj = getattr(current_user, "role", None)
+    actor_role = getattr(actor_role_obj, "value", actor_role_obj) if actor_role_obj is not None else "dispatcher"
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=str(job_id) if job_id is not None else technician_id,
+        correlation_id=resolved_corr,
+    )
+    service = ETAService(db, redis_client, maps_client=client)
+    try:
+        return await service.get_technician_route_display(
+            technician_id=technician_id,
+            job_id=job_id,
+            allow_fallback=allow_fallback,
+            traffic_model=traffic_model,
+            tenant_id=current_user.tenant_id,
+            actor_user_id=getattr(current_user, "user_id", None),
+            actor_role=str(actor_role),
+            correlation_id=resolved_corr,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
 

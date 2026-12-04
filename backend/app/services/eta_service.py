@@ -10,6 +10,7 @@ from ..services.ola_map_client import OlaMapsClient, MapsAPIException
 from .distance import DistanceScoringService
 from .google_maps_client import (
     DEFAULT_ROUTE_OPTIMIZATION_CONFIG,
+    DEFAULT_TECHNICIAN_ROUTE_DISPLAY_CONFIG,
     DEFAULT_TRAFFIC_ETA_CONFIG,
     DEFAULT_TRAVEL_TIME_CONFIG,
     VALID_TRAFFIC_MODELS,
@@ -17,15 +18,20 @@ from .google_maps_client import (
     MapsAPIException as GoogleMapsAPIException,
     AddRouteOptimization,
     Add_route_optimization,
+    AddTechnicianRouteDisplay,
+    Add_technician_route_display,
     AddTrafficBasedETA,
     Add_traffic_based_eta,
     CalculateTravelTime,
     Calculate_travel_time,
     add_route_optimization,
+    add_technician_route_display,
     add_traffic_based_eta,
     calculate_travel_time,
     get_route_optimization_config,
     get_route_optimization_status,
+    get_technician_route_display_config,
+    get_technician_route_display_status,
     get_traffic_eta_config,
     get_traffic_eta_status,
     get_travel_time_config,
@@ -690,6 +696,264 @@ class ETAService:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Provide (technician_id, job_ids) or job_id for route optimization.",
         )
+
+    async def get_technician_route_display(
+        self,
+        *,
+        technician_id: str,
+        job_id: Optional[int] = None,
+        allow_fallback: bool = True,
+        traffic_model: str = "best_guess",
+        tenant_id: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+        actor_role: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Build an authorized, frontend-consumable route/distance/ETA display payload
+        for a technician and job, explicitly surfacing degraded/fallback state rather than
+        returning fake precision on GPS or provider failures.
+        """
+        resolved_corr = correlation_id or str(uuid.uuid4())
+        role_norm = str(actor_role or "dispatcher").strip().lower()
+        allowed_roles = {"super_admin", "admin", "head", "dispatcher", "technician", "customer"}
+        if role_norm not in allowed_roles:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions")
+
+        tech = self.db.query(models.Technician).filter(
+            models.Technician.tech_id == str(technician_id)
+        ).first()
+        if tech is None:
+            try:
+                tech = self.db.query(models.Technician).filter(
+                    models.Technician.technician_id == int(technician_id)
+                ).first()
+            except (TypeError, ValueError):
+                pass
+        if tech is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Technician not found")
+
+        if tenant_id is not None and str(tech.tenant_id) != str(tenant_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant mismatch or access denied")
+
+        if role_norm == "technician" and actor_user_id is not None:
+            if str(actor_user_id) not in {str(tech.tech_id), str(tech.technician_id)}:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Technicians can only view their own route display",
+                )
+
+        # Resolve active job if not supplied
+        job = None
+        if job_id is not None:
+            job = self.db.query(models.Job).filter(models.Job.id == int(job_id)).first()
+            if job is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+            if str(job.tenant_id) != str(tech.tenant_id):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant mismatch or access denied")
+        else:
+            active_statuses = ["EN_ROUTE", "ON_SITE", "IN_PROGRESS", "ASSIGNED", "ACCEPTED"]
+            job = (
+                self.db.query(models.Job)
+                .filter(
+                    models.Job.tenant_id == tech.tenant_id,
+                    models.Job.assigned_technician_id == tech.technician_id,
+                    models.Job.status.in_(active_statuses),
+                )
+                .order_by(models.Job.id.desc())
+                .first()
+            )
+
+        if role_norm == "customer":
+            if job is None or actor_user_id is None or str(getattr(job, "customer_id", "")) != str(actor_user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Customer not authorized for this technician route",
+                )
+            if job.assigned_technician_id != tech.technician_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Technician is not assigned to this customer job",
+                )
+
+        now_utc = datetime.now(timezone.utc)
+        gps_keys = [k for k in (tech.tech_id, str(tech.technician_id)) if k]
+        latest_gps = None
+        for gkey in gps_keys:
+            latest_gps = (
+                self.db.query(models.GPSPing)
+                .filter(models.GPSPing.technician_id == gkey)
+                .order_by(models.GPSPing.timestamp.desc())
+                .first()
+            )
+            if latest_gps is not None:
+                break
+
+        current_location = None
+        gps_stale = True
+        if latest_gps is not None and latest_gps.timestamp is not None:
+            ping_time = (
+                latest_gps.timestamp.replace(tzinfo=timezone.utc)
+                if latest_gps.timestamp.tzinfo is None
+                else latest_gps.timestamp.astimezone(timezone.utc)
+            )
+            age_seconds = (now_utc - ping_time).total_seconds()
+            gps_stale = age_seconds < 0 or age_seconds > 300
+            current_location = {
+                "latitude": float(latest_gps.latitude),
+                "longitude": float(latest_gps.longitude),
+                "last_ping": ping_time.isoformat().replace("+00:00", "Z"),
+                "stale": gps_stale,
+            }
+        elif tech.latitude is not None and tech.longitude is not None:
+            current_location = {
+                "latitude": float(tech.latitude),
+                "longitude": float(tech.longitude),
+                "last_ping": tech.last_ping.isoformat().replace("+00:00", "Z") if tech.last_ping else None,
+                "stale": False,
+            }
+            gps_stale = False
+
+        job_site_payload = None
+        if job is not None:
+            job_site_payload = {
+                "job_id": int(job.id),
+                "latitude": job.site_latitude,
+                "longitude": job.site_longitude,
+                "address": job.site_address or job.location,
+                "job_status": job.status,
+            }
+
+        def _record_display_metrics(degraded_flag: bool) -> None:
+            if not self.redis:
+                return
+            try:
+                self.redis.incr("metrics:route_display_requests_total")
+                if degraded_flag:
+                    self.redis.incr("metrics:route_display_degraded_total")
+            except Exception:
+                pass
+
+        if job is None:
+            _record_display_metrics(False)
+            return {
+                **get_technician_route_display_status(),
+                "technician_id": str(tech.tech_id or tech.technician_id),
+                "job_id": None,
+                "current_location": current_location,
+                "job_site": None,
+                "eta": None,
+                "route_status": {
+                    "state": "NO_ACTIVE_JOB",
+                    "precision": "none",
+                    "degraded": False,
+                    "fallback_used": False,
+                    "fallback_reason": None,
+                    "eta_source": None,
+                    "distance_km": None,
+                    "duration_minutes": None,
+                    "traffic_delay_minutes": None,
+                },
+                "tenant_id": str(tech.tenant_id),
+                "entity_id": str(tech.tech_id or tech.technician_id),
+                "correlation_id": resolved_corr,
+            }
+
+        # Validate job site coordinates safely without returning fake route precision
+        try:
+            validate_coordinates(job.site_latitude, job.site_longitude)
+        except GoogleMapsAPIException:
+            _record_display_metrics(True)
+            return {
+                **get_technician_route_display_status(),
+                "technician_id": str(tech.tech_id or tech.technician_id),
+                "job_id": int(job.id),
+                "current_location": current_location,
+                "job_site": job_site_payload,
+                "eta": None,
+                "route_status": {
+                    "state": "JOB_COORDINATES_UNAVAILABLE",
+                    "precision": "unavailable",
+                    "degraded": True,
+                    "fallback_used": False,
+                    "fallback_reason": "invalid_or_missing_job_coordinates",
+                    "eta_source": None,
+                    "distance_km": None,
+                    "duration_minutes": None,
+                    "traffic_delay_minutes": None,
+                },
+                "tenant_id": str(tech.tenant_id),
+                "entity_id": str(job.id),
+                "correlation_id": resolved_corr,
+            }
+
+        if latest_gps is None or gps_stale:
+            degraded_reason = "gps_stale" if latest_gps is not None else "gps_unavailable"
+            state_label = "GPS_STALE" if latest_gps is not None else "LOCATION_UNAVAILABLE"
+            _record_display_metrics(True)
+            return {
+                **get_technician_route_display_status(),
+                "technician_id": str(tech.tech_id or tech.technician_id),
+                "job_id": int(job.id),
+                "current_location": current_location,
+                "job_site": job_site_payload,
+                "eta": None,
+                "route_status": {
+                    "state": state_label,
+                    "precision": "unavailable",
+                    "degraded": True,
+                    "fallback_used": False,
+                    "fallback_reason": degraded_reason,
+                    "eta_source": None,
+                    "distance_km": None,
+                    "duration_minutes": None,
+                    "traffic_delay_minutes": None,
+                },
+                "tenant_id": str(tech.tenant_id),
+                "entity_id": str(job.id),
+                "correlation_id": resolved_corr,
+            }
+
+        eta_res = await self.calculate_traffic_based_eta(
+            technician_id=str(tech.tech_id or tech.technician_id),
+            job_id=int(job.id),
+            traffic_model=traffic_model,
+            tenant_id=str(tech.tenant_id),
+            allow_fallback=allow_fallback,
+            correlation_id=resolved_corr,
+        )
+        is_fallback = bool(eta_res.get("fallback_used", False))
+        _record_display_metrics(is_fallback)
+        return {
+            **get_technician_route_display_status(),
+            "technician_id": str(tech.tech_id or tech.technician_id),
+            "job_id": int(job.id),
+            "current_location": current_location,
+            "job_site": job_site_payload,
+            "eta": {
+                "timestamp": eta_res.get("eta"),
+                "duration_minutes": eta_res.get("duration_minutes"),
+                "duration_unit": eta_res.get("duration_unit", "minutes"),
+                "traffic_delay_minutes": eta_res.get("traffic_delay_minutes"),
+                "distance_km": eta_res.get("distance_km"),
+                "traffic_model": eta_res.get("traffic_model"),
+            },
+            "route_status": {
+                "state": "DEGRADED_FALLBACK" if is_fallback else "ON_TRACK",
+                "precision": "estimated_haversine" if is_fallback else "traffic_aware",
+                "degraded": is_fallback,
+                "fallback_used": is_fallback,
+                "fallback_reason": eta_res.get("fallback_reason"),
+                "eta_source": eta_res.get("eta_source"),
+                "distance_km": eta_res.get("distance_km"),
+                "duration_minutes": eta_res.get("duration_minutes"),
+                "traffic_delay_minutes": eta_res.get("traffic_delay_minutes"),
+                "cached": bool(eta_res.get("cached", False)),
+            },
+            "tenant_id": str(tech.tenant_id),
+            "entity_id": str(job.id),
+            "correlation_id": eta_res.get("correlation_id") or resolved_corr,
+        }
 
 
 class RouteOptimizationService:

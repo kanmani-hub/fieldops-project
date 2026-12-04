@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useTrackingStore, type TechGpsData, type JobData } from '../../store/trackingStore';
 import { X, Phone, Briefcase, Clock, Navigation, MapPin, User, ChevronDown, ChevronUp } from 'lucide-react';
-import { getTechnicianETA } from '../../services/etaService';
+import * as etaService from '../../services/etaService';
+import { getTechnicianETA, type TechnicianRouteStatus } from '../../services/etaService';
 import JobStatusBadge from '../ui/JobStatusBadge';
 import { ETACountdown } from './ETACountdown';
 import { useRoutePlaybackStore } from '../../store/routePlaybackStore';
@@ -102,6 +103,7 @@ const CardContent: React.FC<{
 }> = ({ tech, onClose, statusStyle, status, getInitials, assignedJobs }) => {
   const [etaText, setEtaText] = useState<string | null>(null);
   const [etaMins, setEtaMins] = useState<number | null>(null);
+  const [routeStatus, setRouteStatus] = useState<TechnicianRouteStatus | null>(null);
   const [loadingEta, setLoadingEta] = useState(false);
 
   // Subscribe to reactive jobs store
@@ -178,17 +180,50 @@ const CardContent: React.FC<{
       }
 
       if (jobIdNum > 0) {
-        getTechnicianETA(tech.id, jobIdNum)
-          .then((res) => {
+        const hasRouteDisplay = Object.prototype.hasOwnProperty.call(etaService, 'getTechnicianRouteDisplay');
+        Promise.resolve(
+          hasRouteDisplay && typeof etaService.getTechnicianRouteDisplay === 'function'
+            ? etaService.getTechnicianRouteDisplay(tech.id, jobIdNum)
+            : null,
+        )
+          .then(async (routeDisplay) => {
+            if (routeDisplay && routeDisplay.status === 'AVAILABLE') {
+              setRouteStatus(routeDisplay.route_status);
+              if (routeDisplay.eta?.timestamp) {
+                setEtaText(routeDisplay.eta.timestamp);
+                setEtaMins(routeDisplay.eta.duration_minutes ?? null);
+                useTrackingStore.getState().updateJobETA(activeJobId, {
+                  eta: routeDisplay.eta.timestamp,
+                  duration_minutes: routeDisplay.eta.duration_minutes ?? 0,
+                  traffic_delay_minutes: routeDisplay.eta.traffic_delay_minutes ?? null,
+                  source: routeDisplay.route_status?.degraded ? 'estimated' : 'calculated',
+                });
+              } else {
+                setEtaText(null);
+                setEtaMins(null);
+              }
+              return;
+            }
+
+            const res = await etaService.getTechnicianETA(tech.id, jobIdNum);
             if (res) {
               setEtaText(res.eta);
               setEtaMins(res.duration_minutes);
-              // Dispatch to Zustand store
+              const isDegraded = res.status === 'estimated' || Boolean(res.fallback);
+              setRouteStatus({
+                state: isDegraded ? 'DEGRADED_FALLBACK' : 'ON_TRACK',
+                precision: isDegraded ? 'estimated_haversine' : 'traffic_aware',
+                degraded: isDegraded,
+                fallback_used: Boolean(res.fallback),
+                eta_source: isDegraded ? 'FallbackETAService' : 'traffic_aware_route',
+                duration_minutes: res.duration_minutes,
+                traffic_delay_minutes: res.traffic_delay_minutes ?? null,
+              });
               useTrackingStore.getState().updateJobETA(activeJobId, {
                 eta: res.eta,
                 duration_minutes: res.duration_minutes,
                 traffic_delay_minutes: res.traffic_delay_minutes || null,
-                source: res.status === 'estimated' ? 'estimated' : 'calculated',
+                source: isDegraded ? 'estimated' : 'calculated',
               });
             }
           })
@@ -204,6 +239,7 @@ const CardContent: React.FC<{
     } else {
       setEtaText(null);
       setEtaMins(null);
+      setRouteStatus(null);
     }
   }, [tech.id, activeJobId, tech.latitude, tech.longitude]);
 
@@ -325,6 +361,27 @@ const CardContent: React.FC<{
             </div>
           )}
         </div>
+
+        {/* Route Status (explicitly surfaces degraded/fallback precision instead of fake precision) */}
+        {routeStatus && (
+          <div
+            className={`flex items-center justify-between rounded-xl px-3 py-2 border text-xs ${
+              routeStatus.degraded
+                ? 'bg-amber-50 border-amber-200 text-amber-800'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            }`}
+            data-testid="detail-route-status"
+          >
+            <span className="font-semibold">
+              {routeStatus.degraded
+                ? `Degraded Route (${routeStatus.fallback_reason || routeStatus.state})`
+                : `Traffic-Aware Route (${routeStatus.state})`}
+            </span>
+            <span className="text-[10px] uppercase tracking-wider font-bold">
+              {routeStatus.precision}
+            </span>
+          </div>
+        )}
 
         {/* ETA */}
         {activeJobId && storeJobs[activeJobId] ? (

@@ -101,3 +101,43 @@ export const subscribeTechnicianLocationUpdates = (
     socket.off("technician_location_updated", handler);
   };
 };
+
+export interface TechnicianRouteUpdatePayload {
+  type?: string;
+  event: string;
+  status: 'AVAILABLE';
+  ui_data: string[];
+  tenant_id: string;
+  technician_id: string;
+  job_id?: number | string | null;
+  correlation_id?: string | null;
+  current_location: { latitude: number; longitude: number; last_ping?: string | null; stale?: boolean } | null;
+  job_site: { job_id?: number | string; latitude?: number | null; longitude?: number | null; address?: string | null } | null;
+  eta: { timestamp?: string | null; duration_minutes?: number | null; traffic_delay_minutes?: number | null; distance_km?: number | null } | null;
+  route_status: {
+    state: string;
+    precision: string;
+    degraded: boolean;
+    fallback_used: boolean;
+    fallback_reason?: string | null;
+  };
+}
+
+/**
+ * Subscribe to real-time authorized technician route display updates on a Socket.IO connection.
+ */
+export const subscribeTechnicianRouteUpdates = (
+  socket: any,
+  callback: (event: TechnicianRouteUpdatePayload) => void
+): (() => void) => {
+  if (!socket) return () => {};
+  const handler = (payload: TechnicianRouteUpdatePayload) => {
+    callback(payload);
+  };
+  socket.on("technician.route.updated", handler);
+  socket.on("route_display_update", handler);
+  return () => {
+    socket.off("technician.route.updated", handler);
+    socket.off("route_display_update", handler);
+  };
+};

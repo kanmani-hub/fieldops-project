@@ -58,6 +58,15 @@ DEFAULT_ROUTE_OPTIMIZATION_CONFIG: dict[str, str] = {
     "status": "PROPOSED",
     "result": "optimized_route",
 }
+DEFAULT_TECHNICIAN_ROUTE_DISPLAY_CONFIG: dict[str, Any] = {
+    "status": "AVAILABLE",
+    "ui_data": [
+        "current_location",
+        "job_site",
+        "eta",
+        "route_status",
+    ],
+}
 VALID_TRAFFIC_MODELS: frozenset[str] = frozenset({"best_guess", "pessimistic", "optimistic"})
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
@@ -2830,3 +2839,105 @@ def add_route_optimization(
 
 AddRouteOptimization = add_route_optimization
 Add_route_optimization = add_route_optimization
+
+
+def get_technician_route_display_status() -> dict[str, Any]:
+    """Return canonical status contract for Add technician route display."""
+    return {
+        "status": DEFAULT_TECHNICIAN_ROUTE_DISPLAY_CONFIG["status"],
+        "ui_data": list(DEFAULT_TECHNICIAN_ROUTE_DISPLAY_CONFIG["ui_data"]),
+    }
+
+
+def get_technician_route_display_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return runtime configuration and degraded visibility rules for technician route display."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        **get_technician_route_display_status(),
+        "provider": "Google Maps",
+        "fallback": "FallbackETAService",
+        "exposes_degraded_state": True,
+        "requires_authorization": True,
+        "timeout_seconds": settings["timeout_seconds"],
+        "rate_limit_per_minute": settings["rate_limit_per_minute"],
+        "credentials": creds,
+        "default_contract": get_technician_route_display_status(),
+    }
+
+
+def add_technician_route_display(
+    *,
+    current_location: dict | None = None,
+    job_site: dict | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical synchronous entrypoint / contract for Add technician route display.
+    Expected Output (JSON):
+    {
+        "status": "AVAILABLE",
+        "ui_data": ["current_location", "job_site", "eta", "route_status"]
+    }
+    """
+    if not run_checks and current_location is None and job_site is None:
+        return get_technician_route_display_status()
+
+    validated_loc = None
+    if current_location is not None:
+        if not isinstance(current_location, Mapping):
+            raise MapsAPIException("INVALID_REQUEST", "current_location must be a mapping.")
+        validated_loc = validate_coordinates(
+            current_location.get("lat", current_location.get("latitude")),
+            current_location.get("lng", current_location.get("longitude")),
+        )
+
+    validated_site = None
+    if job_site is not None:
+        if not isinstance(job_site, Mapping):
+            raise MapsAPIException("INVALID_REQUEST", "job_site must be a mapping.")
+        validated_site = validate_coordinates(
+            job_site.get("lat", job_site.get("latitude")),
+            job_site.get("lng", job_site.get("longitude")),
+        )
+
+    cfg = get_technician_route_display_config(tenant_id=tenant_id, correlation_id=correlation_id)
+    return {
+        **get_technician_route_display_status(),
+        "current_location": (
+            {"latitude": validated_loc[0], "longitude": validated_loc[1]}
+            if validated_loc is not None
+            else None
+        ),
+        "job_site": (
+            {"latitude": validated_site[0], "longitude": validated_site[1]}
+            if validated_site is not None
+            else None
+        ),
+        "route_status": {
+            "state": "CONFIGURED",
+            "degraded": False,
+            "fallback_used": False,
+        },
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+AddTechnicianRouteDisplay = add_technician_route_display
+Add_technician_route_display = add_technician_route_display
