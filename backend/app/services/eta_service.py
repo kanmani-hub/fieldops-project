@@ -45,7 +45,15 @@ from .google_maps_client import (
     validate_coordinates,
     validate_traffic_model,
 )
-from .fallback_eta_service import FallbackETAService
+from .fallback_eta_service import (
+    DEFAULT_MAPS_FALLBACK_CONFIG,
+    AddFallbackWhenMapsAPIFails,
+    Add_fallback_when_maps_api_fails,
+    FallbackETAService,
+    add_fallback_when_maps_api_fails,
+    get_maps_fallback_config,
+    get_maps_fallback_status,
+)
 
 class ETAService:
     def __init__(self, db, redis_client, maps_client: OlaMapsClient | GoogleMapsClient | None = None):
@@ -236,6 +244,10 @@ class ETAService:
             fallback_res["status"] = "estimated"
             fallback_res["eta_source"] = "FallbackETAService"
             fallback_res["fallback_service"] = "FallbackETAService"
+            fallback_res["distance_fallback"] = "haversine"
+            fallback_res["eta_fallback"] = "FallbackETAService"
+            fallback_res["confidence_level"] = "LOW"
+            fallback_res["provider_verified"] = False
             fallback_res["duration_unit"] = "minutes"
             fallback_res["traffic_delay_seconds"] = 0
             fallback_res["traffic_delay_minutes"] = 0.0
@@ -305,7 +317,9 @@ class ETAService:
             "base_duration_minutes": round(route["duration_seconds"] / 60.0, 1),
             "traffic_delay_seconds": traffic_delay_seconds,
             "traffic_delay_minutes": traffic_delay_minutes,
-            "traffic_aware": bool(route.get("traffic_aware", True)),
+            "traffic_aware": False if route.get("fallback") else bool(route.get("traffic_aware", True)),
+            "confidence": "LOW" if route.get("fallback") else "HIGH",
+            "provider_verified": not bool(route.get("fallback", False)),
             "traffic_model": route.get("traffic_model", normalized_model),
             "distance_km": round(route["distance_meters"] / 1000.0, 1),
             "current_location": {
@@ -652,7 +666,9 @@ class ETAService:
             "base_duration_minutes": float(eta_res.get("base_duration_minutes") or eta_res["duration_minutes"]),
             "traffic_delay_seconds": int(eta_res.get("traffic_delay_seconds") or 0),
             "traffic_delay_minutes": float(eta_res.get("traffic_delay_minutes") or 0.0),
-            "traffic_aware": bool(eta_res.get("traffic_aware", not is_fallback)),
+            "traffic_aware": False if is_fallback else bool(eta_res.get("traffic_aware", True)),
+            "confidence": "LOW" if is_fallback else "HIGH",
+            "provider_verified": not is_fallback,
             "traffic_model": eta_res.get("traffic_model") or traffic_model,
             "distance_km": float(eta_res["distance_km"]),
             "calculation_state": "estimated" if is_fallback else "calculated",
