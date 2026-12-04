@@ -35,6 +35,11 @@ DEFAULT_GEOCODING_CONFIG: dict[str, str] = {
     "operation": "geocode",
     "result": "latitude_longitude",
 }
+DEFAULT_REVERSE_GEOCODING_CONFIG: dict[str, str] = {
+    "status": "SUPPORTED",
+    "operation": "reverse_geocode",
+    "result": "address",
+}
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
 MAX_GOOGLE_MAPS_TIMEOUT_SECONDS = 30.0
@@ -66,6 +71,64 @@ def get_geocode_cache_key(address: str, *, region: str | None = None) -> str:
     norm_region = str(region or "").strip().lower()
     digest = hashlib.sha256(f"{address.casefold()}|{norm_region}".encode("utf-8")).hexdigest()
     return f"maps:geocode:{digest}"
+
+
+def validate_coordinates(latitude: Any, longitude: Any) -> tuple[float, float]:
+    """Validate and normalize latitude/longitude pairs into finite coordinate bounds."""
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        raise MapsAPIException("INVALID_REQUEST", "Latitude and longitude must be numeric coordinates.")
+    try:
+        lat = float(latitude)
+        lng = float(longitude)
+    except (TypeError, ValueError) as exc:
+        raise MapsAPIException("INVALID_REQUEST", "Latitude and longitude must be numeric coordinates.") from exc
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise MapsAPIException("INVALID_REQUEST", "Latitude and longitude must be finite numbers.")
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        raise MapsAPIException("INVALID_REQUEST", "Latitude/longitude coordinates out of valid geographic bounds.")
+    return lat, lng
+
+
+def get_reverse_geocode_cache_key(
+    latitude: float,
+    longitude: float,
+    *,
+    language: str | None = None,
+) -> str:
+    """Build a hashed Redis cache key so raw GPS coordinates are not stored in key names."""
+    norm_lang = str(language or "").strip().lower()
+    digest = hashlib.sha256(f"{latitude:.5f},{longitude:.5f}|{norm_lang}".encode("utf-8")).hexdigest()
+    return f"maps:reverse_geocode:{digest}"
+
+
+def format_customer_address_presentation(
+    *,
+    formatted_address: str | None,
+    city: str | None = None,
+    state: str | None = None,
+    country: str | None = None,
+    postal_code: str | None = None,
+    include_street: bool = False,
+) -> dict[str, Any]:
+    """
+    Build customer-facing address presentation separately from internal coordinates.
+    Never includes raw latitude/longitude floats in customer-facing strings.
+    """
+    area_parts = [part for part in (city, state, country) if part]
+    area_summary = ", ".join(area_parts) if area_parts else None
+    if include_street and formatted_address:
+        display_address = str(formatted_address)[:255]
+        precision = "street"
+    else:
+        display_address = area_summary or (str(formatted_address)[:255] if formatted_address else None)
+        precision = "area" if area_summary else ("street" if formatted_address else "none")
+    return {
+        "display_address": display_address,
+        "area_summary": area_summary,
+        "postal_code": postal_code if include_street else None,
+        "precision": precision,
+        "exposes_internal_coordinates": False,
+    }
 
 
 def mask_google_maps_api_key(api_key: str | None) -> str:
@@ -1253,6 +1316,310 @@ class GoogleMapsClient:
         )
         return resolved_payload
 
+    async def reverse_geocode(
+        self,
+        latitude: float,
+        longitude: float,
+        *,
+        language: str | None = None,
+        include_street: bool = False,
+        customer_facing: bool = False,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Convert coordinates into a normalized address representation while keeping
+        internal GPS coordinates separate from customer-facing presentation rules.
+        """
+        lat, lng = validate_coordinates(latitude, longitude)
+        norm_lang = str(language).strip().lower() if isinstance(language, str) and language.strip() else None
+        if norm_lang is not None and (len(norm_lang) < 2 or len(norm_lang) > 10 or any(ch.isspace() for ch in norm_lang)):
+            raise MapsAPIException("INVALID_REQUEST", "Invalid reverse geocode language parameter.")
+
+        resolved_tenant = tenant_id or self.tenant_id
+        resolved_entity = entity_id or self.entity_id
+        resolved_corr = (
+            str(correlation_id).strip()
+            if correlation_id and str(correlation_id).strip()
+            else (self.default_correlation_id or correlation_id_ctx.get() or str(uuid.uuid4()))
+        )
+
+        cache_key = get_reverse_geocode_cache_key(lat, lng, language=norm_lang)
+        try:
+            cached = self.redis.get(cache_key) if self.redis is not None else None
+            if cached:
+                self._record_metric_hit()
+                res = json.loads(cached)
+                res["cached"] = True
+                res["correlation_id"] = resolved_corr
+                if resolved_tenant is not None:
+                    res["tenant_id"] = resolved_tenant
+                if resolved_entity is not None:
+                    res["entity_id"] = resolved_entity
+                presentation = format_customer_address_presentation(
+                    formatted_address=res.get("formatted_address"),
+                    city=(res.get("address") or {}).get("city"),
+                    state=(res.get("address") or {}).get("state"),
+                    country=(res.get("address") or {}).get("country"),
+                    postal_code=(res.get("address") or {}).get("postal_code"),
+                    include_street=include_street,
+                )
+                res["customer_presentation"] = presentation
+                if customer_facing:
+                    res["internal_coordinates"] = None
+                return res
+        except Exception:
+            pass
+
+        if self.cb.is_open() or not self.api_key:
+            raise MapsAPIException(
+                "maps_unavailable",
+                "Circuit breaker is open or Google Maps API key is missing",
+            )
+        if not self.rate_limiter.allow_request():
+            raise MapsAPIException("maps_quota", "Rate limit exceeded (rate limiter)")
+
+        params: dict[str, str] = {
+            "latlng": f"{lat:.6f},{lng:.6f}",
+            "key": self.api_key,
+        }
+        if norm_lang:
+            params["language"] = norm_lang
+
+        start_time = time.time()
+        delay = 1.0
+        response_data: dict[str, Any] | None = None
+        last_attempt = max(1, int(self.max_retries)) - 1
+
+        for attempt in range(max(1, int(self.max_retries))):
+            try:
+                self._record_metric_call()
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
+                    async with session.get(self.geocode_url, params=params) as resp:
+                        if resp.status == 200:
+                            response_data = await resp.json()
+                            break
+                        elif resp.status == 429:
+                            if attempt == last_attempt:
+                                raise MapsAPIException("maps_quota", "Rate limit exceeded (429)")
+                            await asyncio.sleep(delay)
+                            delay *= 2.0
+                        else:
+                            if attempt == last_attempt:
+                                raise MapsAPIException("maps_error", f"HTTP error status: {resp.status}")
+                            break
+            except MapsAPIException:
+                raise
+            except Exception as exc:
+                if attempt == last_attempt:
+                    safe_err = _sanitize_maps_error(exc)
+                    logger.error(
+                        "Google Maps Reverse Geocoding API request failed after %s attempts: %s",
+                        last_attempt + 1,
+                        safe_err,
+                        extra={
+                            "tenant_id": resolved_tenant,
+                            "entity_id": resolved_entity,
+                            "correlation_id": resolved_corr,
+                            "provider": "Google Maps",
+                            "operation": "reverse_geocode",
+                        },
+                    )
+                    if isinstance(exc, asyncio.TimeoutError):
+                        raise MapsAPIException("maps_timeout", f"Request timed out: {safe_err}")
+                    raise MapsAPIException("maps_unavailable", f"Request failed: {safe_err}")
+                await asyncio.sleep(delay)
+                delay *= 2.0
+
+        if not response_data or not isinstance(response_data, dict):
+            self.cb.record_failure()
+            raise MapsAPIException("maps_unavailable", "No response data received from Google Maps Reverse Geocoding API")
+
+        latency_ms = int((time.time() - start_time) * 1000)
+        provider_status = str(response_data.get("status") or "UNKNOWN").upper()
+
+        if provider_status == "ZERO_RESULTS":
+            self.cb.record_success()
+            self._record_metric_latency(latency_ms / 1000.0)
+            logger.info(
+                "Google Maps reverse geocode completed with no results",
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "reverse_geocode",
+                    "provider_status": "ZERO_RESULTS",
+                    "resolution_status": "NO_RESULT",
+                    "latency_ms": latency_ms,
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            return {
+                "status": "SUPPORTED",
+                "operation": "reverse_geocode",
+                "result": "address",
+                "provider": "Google Maps",
+                "provider_status": "ZERO_RESULTS",
+                "resolution_status": "NO_RESULT",
+                "formatted_address": None,
+                "address": None,
+                "customer_presentation": {
+                    "display_address": None,
+                    "area_summary": None,
+                    "postal_code": None,
+                    "precision": "none",
+                    "exposes_internal_coordinates": False,
+                },
+                "internal_coordinates": None if customer_facing else {"latitude": lat, "longitude": lng},
+                "place_id": None,
+                "location_type": None,
+                "cached": False,
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
+        if provider_status != "OK":
+            self.cb.record_failure()
+            logger.warning(
+                "Google Maps reverse geocode failed with provider status=%s",
+                provider_status,
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "reverse_geocode",
+                    "provider_status": provider_status,
+                    "latency_ms": latency_ms,
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            raise MapsAPIException(
+                provider_status,
+                _sanitize_maps_error(response_data.get("error_message") or provider_status),
+            )
+
+        raw_results = response_data.get("results") or []
+        first = raw_results[0] if raw_results and isinstance(raw_results[0], dict) else None
+        formatted_address = str(first.get("formatted_address") or "").strip()[:255] if first else ""
+        if not first or not formatted_address:
+            self.cb.record_success()
+            return {
+                "status": "SUPPORTED",
+                "operation": "reverse_geocode",
+                "result": "address",
+                "provider": "Google Maps",
+                "provider_status": "ZERO_RESULTS",
+                "resolution_status": "NO_RESULT",
+                "formatted_address": None,
+                "address": None,
+                "customer_presentation": {
+                    "display_address": None,
+                    "area_summary": None,
+                    "postal_code": None,
+                    "precision": "none",
+                    "exposes_internal_coordinates": False,
+                },
+                "internal_coordinates": None if customer_facing else {"latitude": lat, "longitude": lng},
+                "place_id": None,
+                "location_type": None,
+                "cached": False,
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
+        components = first.get("address_components") or []
+
+        def _extract_component(*types: str) -> str | None:
+            for comp in components:
+                if not isinstance(comp, dict):
+                    continue
+                comp_types = set(comp.get("types") or [])
+                if comp_types.intersection(types):
+                    val = comp.get("long_name") or comp.get("short_name")
+                    if val and str(val).strip():
+                        return str(val).strip()[:120]
+            return None
+
+        street_number = _extract_component("street_number")
+        route_name = _extract_component("route")
+        street = " ".join(p for p in (street_number, route_name) if p) or _extract_component("sublocality", "neighborhood")
+        city = _extract_component("locality", "postal_town", "administrative_area_level_2", "administrative_area_level_3")
+        state = _extract_component("administrative_area_level_1")
+        postal_code = _extract_component("postal_code")
+        country = _extract_component("country")
+
+        geom = first.get("geometry") or {}
+        place_id = str(first.get("place_id") or "")[:128] or None
+        location_type = str(geom.get("location_type") or "") or None
+
+        normalized_address = {
+            "formatted_address": formatted_address,
+            "street": street,
+            "city": city,
+            "state": state,
+            "postal_code": postal_code,
+            "country": country,
+        }
+        presentation = format_customer_address_presentation(
+            formatted_address=formatted_address,
+            city=city,
+            state=state,
+            country=country,
+            postal_code=postal_code,
+            include_street=include_street,
+        )
+
+        self.cb.record_success()
+        self._record_metric_latency(latency_ms / 1000.0)
+
+        payload: dict[str, Any] = {
+            "status": "SUPPORTED",
+            "operation": "reverse_geocode",
+            "result": "address",
+            "provider": "Google Maps",
+            "provider_status": provider_status,
+            "resolution_status": "RESOLVED",
+            "formatted_address": None if (customer_facing and not include_street) else formatted_address,
+            "address": normalized_address if not customer_facing else {
+                "city": city,
+                "state": state,
+                "country": country,
+                "formatted_address": presentation["display_address"],
+            },
+            "customer_presentation": presentation,
+            "internal_coordinates": None if customer_facing else {"latitude": round(lat, 7), "longitude": round(lng, 7)},
+            "place_id": place_id,
+            "location_type": location_type,
+            "cached": False,
+            "tenant_id": resolved_tenant,
+            "entity_id": resolved_entity,
+            "correlation_id": resolved_corr,
+        }
+
+        try:
+            if self.redis is not None and not customer_facing:
+                self.redis.setex(cache_key, 3600, json.dumps(payload))
+        except Exception:
+            pass
+
+        logger.info(
+            "Google Maps reverse geocode resolved address",
+            extra={
+                "provider": "Google Maps",
+                "operation": "reverse_geocode",
+                "provider_status": provider_status,
+                "resolution_status": "RESOLVED",
+                "latency_ms": latency_ms,
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            },
+        )
+        return payload
+
 
 def persist_job_geocoded_coordinates(
     db,
@@ -1412,3 +1779,81 @@ def add_geocoding_support(
 
 AddGeocodingSupport = add_geocoding_support
 Add_geocoding_support = add_geocoding_support
+
+
+def get_reverse_geocoding_status() -> dict[str, str]:
+    """Return canonical status contract for Add reverse geocoding support."""
+    return dict(DEFAULT_REVERSE_GEOCODING_CONFIG)
+
+
+def get_reverse_geocoding_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return reverse geocoding runtime config and customer-facing presentation rules."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "SUPPORTED",
+        "operation": "reverse_geocode",
+        "result": "address",
+        "provider": "Google Maps",
+        "geocode_url": settings["geocode_url"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "max_retries": settings["max_retries"],
+        "handles_zero_results": True,
+        "separates_internal_coordinates_and_customer_presentation": True,
+        "credentials": creds,
+        "default_contract": dict(DEFAULT_REVERSE_GEOCODING_CONFIG),
+    }
+
+
+def add_reverse_geocoding_support(
+    *,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add reverse geocoding support.
+    Expected Output (JSON):
+    {
+        "status": "SUPPORTED",
+        "operation": "reverse_geocode",
+        "result": "address"
+    }
+    """
+    if not run_checks and latitude is None and longitude is None:
+        return dict(DEFAULT_REVERSE_GEOCODING_CONFIG)
+
+    validated = (
+        validate_coordinates(latitude, longitude)
+        if (latitude is not None or longitude is not None)
+        else None
+    )
+    cfg = get_reverse_geocoding_config(
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        **dict(DEFAULT_REVERSE_GEOCODING_CONFIG),
+        "coordinates_valid": validated is not None,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+AddReverseGeocodingSupport = add_reverse_geocoding_support
+Add_reverse_geocoding_support = add_reverse_geocoding_support

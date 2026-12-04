@@ -2754,6 +2754,8 @@ from app.services.google_maps_client import (
     get_geocoding_status,
     get_google_maps_config,
     get_google_maps_status,
+    get_reverse_geocoding_config,
+    get_reverse_geocoding_status,
     persist_job_geocoded_coordinates,
 )
 from app.celery_app import (
@@ -2996,4 +2998,101 @@ async def post_gps_geocode_route(
         "persisted": bool(persisted_info and persisted_info.get("persisted")),
         "job_location": persisted_info,
     }
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Reverse Geocoding Endpoints
+# ---------------------------------------------------------------------------
+
+
+class ReverseGeocodeRequest(BaseModel):
+    latitude: float
+    longitude: float
+    language: Optional[str] = None
+    audience: str = "internal"
+    include_street: bool = False
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/reverse-geocode/status",
+    summary="Get Reverse Geocoding Support Status",
+    description="Returns canonical status contract for Add reverse geocoding support.",
+)
+def get_gps_reverse_geocode_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Add reverse geocoding support."""
+    _ = authorization
+    return get_reverse_geocoding_status()
+
+
+@router.get(
+    "/reverse-geocode/config",
+    summary="Get Reverse Geocoding Runtime Configuration",
+    description="Returns reverse geocoding settings and address presentation rules safely.",
+)
+def get_gps_reverse_geocode_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return reverse geocoding configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_reverse_geocoding_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/reverse-geocode",
+    summary="Reverse Geocode Coordinates",
+    description="Converts validated coordinates into a normalized address without leaking secrets or internal coordinates to customer views.",
+)
+async def post_gps_reverse_geocode_route(
+    payload: ReverseGeocodeRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    redis_client=Depends(get_redis_client),
+):
+    """Reverse geocode coordinates with strict separation of internal coordinates and customer presentation."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    audience = str(payload.audience or "internal").strip().lower()
+    if audience not in {"internal", "customer"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="audience must be 'internal' or 'customer'",
+        )
+
+    customer_facing = audience == "customer"
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.entity_id,
+        correlation_id=correlation_id,
+    )
+    try:
+        return await client.reverse_geocode(
+            payload.latitude,
+            payload.longitude,
+            language=payload.language,
+            include_street=payload.include_street,
+            customer_facing=customer_facing,
+            tenant_id=current_user.tenant_id,
+            entity_id=payload.entity_id,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
 
