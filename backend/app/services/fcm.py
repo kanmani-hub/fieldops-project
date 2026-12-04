@@ -38,6 +38,12 @@ from .integration_retry import (
     get_integration_retry_config,
     get_integration_retry_status,
 )
+from .integration_timeouts import (
+    ensure_no_open_db_transaction,
+    is_timeout_exception,
+    record_provider_timeout_metric,
+    resolve_provider_timeout,
+)
 from .preferences import (
     DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
     TECHNICIAN_NOTIFICATION_CHANNELS,
@@ -326,13 +332,17 @@ async def send_job_assignment_notification(
         return {"sent": 0, "failed": 0, "delivery_ids": []}
 
     idem_redis_client = None
+    try:
+        from ..redis_client import get_redis_client
+
+        idem_redis_client = get_redis_client()
+    except Exception:
+        idem_redis_client = None
+
     idem_cache_key = None
     if idempotency_key and str(idempotency_key).strip():
         idem_cache_key = f"fcm_idem:{norm_tenant}:{str(idempotency_key).strip()}"
         try:
-            from ..redis_client import get_redis_client
-
-            idem_redis_client = get_redis_client()
             if idem_redis_client:
                 cached = idem_redis_client.get(idem_cache_key)
                 if cached:
@@ -537,6 +547,18 @@ async def send_job_assignment_notification(
 
         ticket: dict = {}
         last_error: Exception | None = None
+        expo_timeout = resolve_provider_timeout("expo", "send_push")
+        tech_id_str = str(tech.tech_id)
+        token_str = str(token)
+        # Release any implicit read transaction before awaiting remote Expo API
+        ensure_no_open_db_transaction(
+            db,
+            provider="expo",
+            operation="send_push",
+            tenant_id=norm_tenant,
+            entity_id=str(job_id),
+            correlation_id=str(correlation_id) if correlation_id is not None else None,
+        )
         expo_executor = IntegrationRetryExecutor(
             IntegrationRetryPolicy("push", max_attempts=bounded_retries, jitter=jitter),
             redis_client=idem_redis_client,
@@ -549,7 +571,7 @@ async def send_job_assignment_notification(
                 EXPO_PUSH_URL,
                 json=message,
                 headers=headers,
-                timeout=10,
+                timeout=expo_timeout,
             )
             response.raise_for_status()
             response_data = response.json().get("data")
@@ -589,7 +611,7 @@ async def send_job_assignment_notification(
                 "Expo Push Service request failed",
                 extra={
                     **log_extra,
-                    "technician_id": tech.tech_id,
+                    "technician_id": tech_id_str,
                     "error_type": type(last_error).__name__,
                 },
             )
@@ -597,7 +619,7 @@ async def send_job_assignment_notification(
                 _record_delivery(
                     db,
                     tenant_id=norm_tenant,
-                    technician_id=str(tech.tech_id),
+                    technician_id=tech_id_str,
                     job_id=str(job_id),
                     status="failed",
                     error_message=f"Expo push request failed: {type(last_error).__name__}",
@@ -611,7 +633,7 @@ async def send_job_assignment_notification(
                 _record_delivery(
                     db,
                     tenant_id=norm_tenant,
-                    technician_id=str(tech.tech_id),
+                    technician_id=tech_id_str,
                     job_id=str(job_id),
                     status="delivered",
                     ticket_id=ticket.get("id"),
@@ -624,9 +646,9 @@ async def send_job_assignment_notification(
         error_message = str(ticket.get("message") or "Expo rejected the push.")
         if error_code in FCM_PERMANENT_ERROR_CODES:
             db.query(Technician).filter(
-                Technician.tech_id == tech.tech_id,
+                Technician.tech_id == tech_id_str,
                 Technician.tenant_id == norm_tenant,
-                Technician.fcm_token == token,
+                Technician.fcm_token == token_str,
             ).update(
                 {"fcm_token": None, "device_type": None},
                 synchronize_session=False,
@@ -636,7 +658,7 @@ async def send_job_assignment_notification(
             "Expo Push Service rejected a technician notification",
             extra={
                 **log_extra,
-                "technician_id": tech.tech_id,
+                "technician_id": tech_id_str,
                 "error_code": error_code,
             },
         )
@@ -644,7 +666,7 @@ async def send_job_assignment_notification(
             _record_delivery(
                 db,
                 tenant_id=norm_tenant,
-                technician_id=str(tech.tech_id),
+                technician_id=tech_id_str,
                 job_id=str(job_id),
                 status="failed",
                 error_message=error_message[:500],

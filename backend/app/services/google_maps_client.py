@@ -27,6 +27,21 @@ from .integration_errors import (
     normalize_integration_error,
     sanitize_integration_error,
 )
+from .integration_timeouts import (
+    DEFAULT_PROVIDER_TIMEOUT_CONFIG,
+    PROVIDER_OPERATION_TIMEOUTS,
+    AddProviderTimeoutHandling,
+    Add_provider_timeout_handling,
+    add_provider_timeout_handling,
+    convert_timeout_to_state,
+    ensure_no_open_db_transaction,
+    get_provider_timeout_config,
+    get_provider_timeout_metrics,
+    get_provider_timeout_status,
+    is_timeout_exception,
+    record_provider_timeout_metric,
+    resolve_provider_timeout,
+)
 
 logger = logging.getLogger("fieldops")
 
@@ -669,6 +684,9 @@ class GoogleMapsClient:
         self.api_key = str(source.get("GOOGLE_MAPS_API_KEY") or "").strip()
         self.base_url = settings["base_url"]
         self.geocode_url = settings["geocode_url"]
+        self._explicit_timeout = timeout_seconds is not None or bool(
+            str(source.get("GOOGLE_MAPS_TIMEOUT_SECONDS") or "").strip()
+        )
         if timeout_seconds is not None:
             t_val = float(timeout_seconds)
             if not math.isfinite(t_val) or t_val < MIN_GOOGLE_MAPS_TIMEOUT_SECONDS or t_val > MAX_GOOGLE_MAPS_TIMEOUT_SECONDS:
@@ -703,6 +721,15 @@ class GoogleMapsClient:
             entity_id=entity_id,
             correlation_id=correlation_id,
         )
+
+    def get_operation_timeout(self, operation: str = "default") -> float:
+        """Resolve bounded per-operation timeout for Google Maps API requests."""
+        cap = (
+            None
+            if not getattr(self, "_explicit_timeout", False) and operation == "route_optimization"
+            else float(self.timeout_seconds)
+        )
+        return resolve_provider_timeout("google_maps", operation, cap_seconds=cap)
 
     def _record_metric_call(self, *, operation: str = "distance_matrix"):
         safe_op = operation if operation in _VALID_METRIC_OPERATIONS else "unknown"
@@ -773,11 +800,33 @@ class GoogleMapsClient:
             or str(uuid.uuid4())
         )
         if self.redis is None:
+            if safe_reason == "timeout":
+                record_provider_timeout_metric(
+                    None,
+                    provider="google_maps",
+                    operation=safe_op,
+                    timeout_seconds=self.get_operation_timeout(safe_op),
+                    tenant_id=resolved_tenant,
+                    entity_id=resolved_entity,
+                    correlation_id=resolved_corr,
+                    fallback_used=True,
+                )
             return
         try:
-            self.redis.incr("metrics:maps_api_failures_total")
+            self.redis.incr("metrics:maps_api_calls_total" if False else "metrics:maps_api_failures_total")
             self.redis.incr(f"metrics:maps_api_failures_by_op:{safe_op}")
             self.redis.incr(f"metrics:maps_api_failures_by_reason:{safe_reason}")
+            if safe_reason == "timeout":
+                record_provider_timeout_metric(
+                    self.redis,
+                    provider="google_maps",
+                    operation=safe_op,
+                    timeout_seconds=self.get_operation_timeout(safe_op),
+                    tenant_id=resolved_tenant,
+                    entity_id=resolved_entity,
+                    correlation_id=resolved_corr,
+                    fallback_used=True,
+                )
             if not rate_limited:
                 return
 
@@ -984,8 +1033,8 @@ class GoogleMapsClient:
                 "key": self.api_key,
             }
             self._record_metric_call(operation="distance")
-            distance_timeout = min(2.0, float(self.timeout_seconds))
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
+            distance_timeout = self.get_operation_timeout("distance")
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=distance_timeout)) as session:
                 async with session.get(self.base_url, params=params, timeout=distance_timeout) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -1559,7 +1608,8 @@ class GoogleMapsClient:
         for attempt in range(max(1, int(self.max_retries))):
             try:
                 self._record_metric_call()
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
+                dm_timeout = self.get_operation_timeout("distance_matrix")
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=dm_timeout)) as session:
                     async with session.get(url, params=params) as resp:
                         if resp.status == 200:
                             response_data = await resp.json()
@@ -1952,7 +2002,8 @@ class GoogleMapsClient:
         for attempt in range(max(1, int(self.max_retries))):
             try:
                 self._record_metric_call(operation="geocode")
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
+                geocode_timeout = self.get_operation_timeout("geocode")
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=geocode_timeout)) as session:
                     async with session.get(self.geocode_url, params=params) as resp:
                         if resp.status == 200:
                             response_data = await resp.json()
@@ -2312,7 +2363,8 @@ class GoogleMapsClient:
         for attempt in range(max(1, int(self.max_retries))):
             try:
                 self._record_metric_call(operation="reverse_geocode")
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
+                rev_timeout = self.get_operation_timeout("reverse_geocode")
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=rev_timeout)) as session:
                     async with session.get(self.geocode_url, params=params) as resp:
                         if resp.status == 200:
                             response_data = await resp.json()

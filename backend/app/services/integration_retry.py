@@ -31,6 +31,11 @@ from .integration_errors import (
     normalize_integration_error,
     sanitize_integration_error,
 )
+from .integration_timeouts import (
+    ensure_no_open_db_transaction,
+    record_provider_timeout_metric,
+    resolve_provider_timeout,
+)
 
 logger = logging.getLogger("fieldops")
 T = TypeVar("T")
@@ -533,6 +538,14 @@ class IntegrationRetryExecutor:
 
         sleep_impl = self.sleep_fn if self.sleep_fn is not None else time.sleep
         max_attempts = self.policy.max_attempts
+        ensure_no_open_db_transaction(
+            self.db,
+            provider=provider,
+            operation=operation,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=resolved_corr,
+        )
 
         for attempt in range(1, max_attempts + 1):
             self._incr_metric("attempts_total")
@@ -550,6 +563,19 @@ class IntegrationRetryExecutor:
                     entity_id=entity_id,
                     correlation_id=resolved_corr,
                 )
+                if std_err.category == IntegrationErrorCategory.TIMEOUT:
+                    record_provider_timeout_metric(
+                        self.redis,
+                        provider=provider,
+                        operation=operation,
+                        timeout_seconds=resolve_provider_timeout(provider, operation),
+                        tenant_id=tenant_id,
+                        entity_id=entity_id,
+                        correlation_id=resolved_corr,
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        fallback_used=False,
+                    )
                 if not can_retry or attempt >= max_attempts:
                     self._incr_metric("terminal_total")
                     persist_terminal_failure(
@@ -625,6 +651,14 @@ class IntegrationRetryExecutor:
             return replay
 
         max_attempts = self.policy.max_attempts
+        ensure_no_open_db_transaction(
+            self.db,
+            provider=provider,
+            operation=operation,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=resolved_corr,
+        )
 
         for attempt in range(1, max_attempts + 1):
             self._incr_metric("attempts_total")
@@ -642,6 +676,19 @@ class IntegrationRetryExecutor:
                     entity_id=entity_id,
                     correlation_id=resolved_corr,
                 )
+                if std_err.category == IntegrationErrorCategory.TIMEOUT:
+                    record_provider_timeout_metric(
+                        self.redis,
+                        provider=provider,
+                        operation=operation,
+                        timeout_seconds=resolve_provider_timeout(provider, operation),
+                        tenant_id=tenant_id,
+                        entity_id=entity_id,
+                        correlation_id=resolved_corr,
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        fallback_used=False,
+                    )
                 if not can_retry or attempt >= max_attempts:
                     self._incr_metric("terminal_total")
                     persist_terminal_failure(

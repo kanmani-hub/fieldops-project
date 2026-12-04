@@ -7,8 +7,28 @@ import phonenumbers
 from phonenumbers import NumberParseException
 from twilio.base.exceptions import TwilioRestException
 from twilio.rest import Client
+try:
+    from twilio.http.http_client import TwilioHttpClient
+except ImportError:  # pragma: no cover
+    TwilioHttpClient = None
 import json
 from typing import Any
+
+from ..integration_timeouts import (
+    DEFAULT_PROVIDER_TIMEOUT_CONFIG,
+    PROVIDER_OPERATION_TIMEOUTS,
+    AddProviderTimeoutHandling,
+    Add_provider_timeout_handling,
+    add_provider_timeout_handling,
+    convert_timeout_to_state,
+    ensure_no_open_db_transaction,
+    get_provider_timeout_config,
+    get_provider_timeout_metrics,
+    get_provider_timeout_status,
+    is_timeout_exception,
+    record_provider_timeout_metric,
+    resolve_provider_timeout,
+)
 
 from ..integration_retry import (
     DEFAULT_EXPONENTIAL_BACKOFF_CONFIG,
@@ -212,12 +232,23 @@ class SMSResult:
 
 
 class TwilioSMSService:
-    def __init__(self):
+    def __init__(self, *, timeout_seconds: float | None = None):
         self.account_sid = os.getenv("TWILIO_ACCOUNT_SID")
         self.auth_token = os.getenv("TWILIO_AUTH_TOKEN")
         self.from_number = os.getenv("TWILIO_PHONE_NUMBER")
         self.test_mode = os.getenv("TWILIO_TEST_MODE", "false").lower() == "true"
         self.dry_run = os.getenv("TWILIO_DRY_RUN", "false").lower() == "true"
+        raw_env_timeout = os.getenv("TWILIO_TIMEOUT_SECONDS")
+        resolved_override = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else (float(raw_env_timeout) if raw_env_timeout and raw_env_timeout.strip() else None)
+        )
+        self.timeout_seconds = resolve_provider_timeout(
+            "twilio",
+            "send_sms",
+            override_seconds=resolved_override,
+        )
 
         # Redis is used to track the current SMS delivery state.
         try:
@@ -231,10 +262,18 @@ class TwilioSMSService:
         self.client = None
 
         if not self.dry_run and not self.test_mode:
-            self.client = Client(
-                self.account_sid,
-                self.auth_token,
-    )
+            http_client = TwilioHttpClient(timeout=self.timeout_seconds) if TwilioHttpClient is not None else None
+            try:
+                if http_client is not None:
+                    self.client = Client(
+                        self.account_sid,
+                        self.auth_token,
+                        http_client=http_client,
+                    )
+                else:
+                    self.client = Client(self.account_sid, self.auth_token)
+            except TypeError:
+                self.client = Client(self.account_sid, self.auth_token)
 
     def validate_phone_number(self, phone_number: str) -> str:
         return _parse_e164(phone_number)
@@ -367,6 +406,8 @@ class TwilioSMSService:
                 to_number=formatted_number,
                 max_retries=bounded_retries,
                 status_callback=status_callback,
+                tenant_id=norm_tenant,
+                correlation_id=correlation_id,
             )
 
             logger.info(
@@ -574,7 +615,36 @@ class TwilioSMSService:
         status_callback: str | None = None,
         jitter: bool = False,
         max_delay_seconds: float = 16.0,
+        timeout_seconds: float | None = None,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+        db: Any = None,
     ):
+        effective_timeout = resolve_provider_timeout(
+            "twilio",
+            "send_sms",
+            override_seconds=(
+                timeout_seconds
+                if timeout_seconds is not None
+                else getattr(self, "timeout_seconds", None)
+            ),
+        )
+        ensure_no_open_db_transaction(
+            db,
+            provider="twilio",
+            operation="send_sms",
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+        )
+        http_client = getattr(self.client, "http_client", None)
+        if http_client is not None and hasattr(http_client, "timeout"):
+            try:
+                http_client.timeout = effective_timeout
+            except Exception:
+                pass
+
         bounded_retries = max(1, min(int(max_retries or 1), MAX_SMS_RETRIES))
         policy = IntegrationRetryPolicy(
             "sms",
@@ -587,7 +657,6 @@ class TwilioSMSService:
             redis_client=getattr(self, "redis", None),
             sleep_fn=time.sleep,
         )
-
         def _invoke():
             request = {
                 "body": body,
@@ -602,6 +671,9 @@ class TwilioSMSService:
             _invoke,
             provider="twilio",
             operation="send_sms",
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
             retry_predicate=is_transient_twilio_error,
             raise_raw_exception=True,
         )
@@ -616,6 +688,7 @@ def get_twilio_sms_verification_config() -> dict[str, Any]:
         "channel": "sms",
         "sms_max_length": SMS_MAX_LENGTH,
         "max_retries": MAX_SMS_RETRIES,
+        "timeout_seconds": resolve_provider_timeout("twilio", "send_sms"),
         "max_bulk_recipients": MAX_BULK_RECIPIENTS,
         "rate_limit_max_per_minute": SMS_RATE_LIMIT_MAX,
         "delivery_ttl_seconds": SMS_DELIVERY_TTL_SECONDS,

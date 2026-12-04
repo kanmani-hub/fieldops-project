@@ -51,6 +51,22 @@ from .integration_errors import (
     normalize_integration_error,
     sanitize_integration_error,
 )
+from .integration_timeouts import (
+    DEFAULT_PROVIDER_TIMEOUT_CONFIG,
+    PROVIDER_OPERATION_TIMEOUTS,
+    AddProviderTimeoutHandling,
+    Add_provider_timeout_handling,
+    add_provider_timeout_handling,
+    await_with_timeout_safely,
+    convert_timeout_to_state,
+    ensure_no_open_db_transaction,
+    get_provider_timeout_config,
+    get_provider_timeout_metrics,
+    get_provider_timeout_status,
+    is_timeout_exception,
+    record_provider_timeout_metric,
+    resolve_provider_timeout,
+)
 
 from .preferences import (
     DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
@@ -337,7 +353,13 @@ class SendGridEmailService:
         test_mode: bool | None = None,
         client: Any = None,
         max_retries: int = MAX_SENDGRID_RETRIES,
+        timeout_seconds: float | None = None,
     ) -> None:
+        self.timeout_seconds = resolve_provider_timeout(
+            "sendgrid",
+            "send_email",
+            override_seconds=timeout_seconds,
+        )
         self.api_key = (
             api_key if api_key is not None else (os.getenv("SENDGRID_API_KEY") or "")
         ).strip()
@@ -513,9 +535,17 @@ class SendGridEmailService:
         )
 
         last_status: int | None = None
+        try:
+            timeout_redis = get_redis_client()
+        except Exception:
+            timeout_redis = None
+
         for attempt in range(self.max_retries):
             try:
-                response = await asyncio.to_thread(self._client.send, message)
+                response = await await_with_timeout_safely(
+                    asyncio.to_thread(self._client.send, message),
+                    timeout_seconds=self.timeout_seconds,
+                )
                 status_code = self._extract_status_code(response) or 500
                 if status_code in SENDGRID_ACCEPTED_STATUS_CODES:
                     message_id = self._extract_message_id(response) or uuid.uuid4().hex
@@ -541,8 +571,20 @@ class SendGridEmailService:
                         status_code=status_code,
                         error=f"SendGrid rejected email with status {status_code}.",
                     )
-            except (TimeoutError, ConnectionError, OSError) as exc:
+            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
                 last_status = 503
+                if is_timeout_exception(exc):
+                    record_provider_timeout_metric(
+                        timeout_redis,
+                        provider="sendgrid",
+                        operation="send_email",
+                        timeout_seconds=self.timeout_seconds,
+                        tenant_id=norm_tenant,
+                        entity_id=str(job_id) if job_id is not None else None,
+                        correlation_id=correlation_id,
+                        attempt=attempt + 1,
+                        max_attempts=self.max_retries,
+                    )
                 logger.warning(
                     "SendGrid transport failure: %s",
                     type(exc).__name__,
