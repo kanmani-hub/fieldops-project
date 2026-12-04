@@ -39,6 +39,18 @@ from ..models import (
 )
 from ..redis_client import get_redis_client
 from ..context import correlation_id_ctx
+from .integration_errors import (
+    DEFAULT_COMMON_INTEGRATION_ERROR_CONFIG,
+    AddCommonIntegrationErrorHandling,
+    Add_common_integration_error_handling,
+    IntegrationError,
+    IntegrationErrorCategory,
+    add_common_integration_error_handling,
+    get_common_integration_error_config,
+    get_common_integration_error_status,
+    normalize_integration_error,
+    sanitize_integration_error,
+)
 
 from .preferences import (
     DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
@@ -2806,6 +2818,19 @@ class ProviderFailureHandler:
                 extra=log_extra,
             )
 
+        std_error = normalize_integration_error(
+            exc,
+            provider=norm_provider.lower(),
+            operation=f"notify:{norm_channel}",
+            status_code=status_code,
+            error_code=error_code or classification["reason_code"],
+            category_hint=classification["category"],
+            message=safe_error,
+            tenant_id=norm_tenant,
+            entity_id=str(job_id) if job_id is not None else None,
+            correlation_id=safe_corr,
+        )
+
         return {
             "status": "HANDLED",
             "failure_path": "RETRY_OR_TERMINAL_FAILURE",
@@ -2814,6 +2839,7 @@ class ProviderFailureHandler:
             "provider": norm_provider,
             "channel": norm_channel,
             "category": classification["category"],
+            "error_category": std_error.category.value,
             "reason_code": classification["reason_code"],
             "retryable": should_retry,
             "terminal": is_terminal,
@@ -2825,7 +2851,7 @@ class ProviderFailureHandler:
             "job_state_preserved": True,
             "recorded_delivery": recorded_delivery,
             "recorded_audit": recorded_audit,
-            "error_message": safe_error,
+            "error_message": sanitize_integration_error(safe_error),
             "tenant_id": norm_tenant,
             "job_id": str(job_id) if job_id is not None else None,
             "recipient_id": str(recipient_id) if recipient_id is not None else None,

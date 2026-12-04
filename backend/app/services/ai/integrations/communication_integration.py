@@ -49,6 +49,18 @@ from app.services.ai.FieldOpsAI.services.communication_service import (
 from app.services.ai.FieldOpsAI.schemas.communication_configuration import (
     CommunicationChannelDisabledError,
 )
+from app.services.integration_errors import (
+    DEFAULT_COMMON_INTEGRATION_ERROR_CONFIG,
+    AddCommonIntegrationErrorHandling,
+    Add_common_integration_error_handling,
+    IntegrationError,
+    IntegrationErrorCategory,
+    add_common_integration_error_handling,
+    get_common_integration_error_config,
+    get_common_integration_error_status,
+    normalize_integration_error,
+    sanitize_integration_error,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -88,15 +100,36 @@ class JobStatusEventLike(Protocol):
 # ==========================================================
 
 
-class CommunicationIntegrationError(RuntimeError):
+class CommunicationIntegrationError(IntegrationError):
     """
     Safe error raised when recipient-facing content cannot be
     generated through the production communication workflow.
     """
 
-    def __init__(self, message: str, *, failure_category: str | None = None) -> None:
-        super().__init__(message)
-        self.failure_category = failure_category or "provider_failure"
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_category: str | None = None,
+        provider: str = "ai_communication",
+        operation: str = "generate",
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+        internal_diagnostics: dict[str, Any] | None = None,
+    ) -> None:
+        resolved_legacy_category = failure_category or "provider_failure"
+        super().__init__(
+            message,
+            category=resolved_legacy_category,
+            provider=provider,
+            operation=operation,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+            internal_diagnostics=internal_diagnostics,
+        )
+        self.failure_category = resolved_legacy_category
 
 
 def classify_communication_failure(exc: BaseException) -> str:
@@ -225,19 +258,35 @@ class CommunicationIntegration:
 
         except Exception as exc:
             category = classify_communication_failure(exc)
+            std_err = normalize_integration_error(
+                exc,
+                provider="ai_communication",
+                operation="generate",
+                category_hint=category,
+                tenant_id=tenant_id,
+                entity_id=str(getattr(event, "job_id", "")) or None,
+                correlation_id=correlation_id_ctx.get(),
+            )
             logger.warning(
-                "Production communication integration failed: category=%s tenant_id=%s job_id=%s channel=%s correlation_id=%s",
+                "Production communication integration failed: category=%s std_category=%s tenant_id=%s job_id=%s channel=%s correlation_id=%s",
                 category,
+                std_err.category.value,
                 tenant_id,
                 getattr(event, "job_id", None),
                 channel,
-                correlation_id_ctx.get(),
+                std_err.correlation_id,
                 exc_info=False,
             )
 
             raise CommunicationIntegrationError(
                 "Safe communication could not be generated.",
                 failure_category=category,
+                provider="ai_communication",
+                operation="generate",
+                tenant_id=tenant_id,
+                entity_id=str(getattr(event, "job_id", "")) or None,
+                correlation_id=std_err.correlation_id,
+                internal_diagnostics=std_err.internal_diagnostics,
             ) from exc
 
     # ======================================================
@@ -413,7 +462,10 @@ class CommunicationIntegration:
             # Do not expose the complete ValidationError.
             raise CommunicationIntegrationError(
                 "The job-status event could not be converted "
-                "into a valid communication context."
+                "into a valid communication context.",
+                failure_category="validation_error",
+                entity_id=str(getattr(event, "job_id", "")) or None,
+                correlation_id=correlation_id_ctx.get(),
             ) from exc
 
     # ======================================================
@@ -525,7 +577,8 @@ class CommunicationIntegration:
 
         if normalized not in supported_channels:
             raise CommunicationIntegrationError(
-                "The notification channel is not supported."
+                "The notification channel is not supported.",
+                failure_category="validation_error",
             )
 
         return normalized
@@ -564,7 +617,8 @@ class CommunicationIntegration:
         if normalized not in supported_recipients:
             raise CommunicationIntegrationError(
                 "The notification recipient type is not "
-                "supported."
+                "supported.",
+                failure_category="validation_error",
             )
 
         return normalized

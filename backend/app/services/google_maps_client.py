@@ -15,6 +15,18 @@ from urllib.parse import urlsplit
 
 from ..context import correlation_id_ctx
 from ..secret import is_production, validate_secret
+from .integration_errors import (
+    DEFAULT_COMMON_INTEGRATION_ERROR_CONFIG,
+    AddCommonIntegrationErrorHandling,
+    Add_common_integration_error_handling,
+    IntegrationError,
+    IntegrationErrorCategory,
+    add_common_integration_error_handling,
+    get_common_integration_error_config,
+    get_common_integration_error_status,
+    normalize_integration_error,
+    sanitize_integration_error,
+)
 
 logger = logging.getLogger("fieldops")
 
@@ -214,12 +226,7 @@ def mask_google_maps_api_key(api_key: str | None) -> str:
 
 def _sanitize_maps_error(raw_error: object) -> str:
     """Redact API keys or URL key query parameters from provider error strings."""
-    text = str(raw_error or "").strip()
-    if not text:
-        return "Google Maps provider error"
-    text = _MAPS_KEY_PARAM_RE.sub(r"\1***", text)
-    text = _GOOGLE_API_KEY_RE.sub("AIza***", text)
-    return text[:400]
+    return sanitize_integration_error(raw_error, fallback="Google Maps provider error")
 
 
 def resolve_google_maps_runtime_settings(
@@ -483,8 +490,28 @@ validate_google_maps_api_key = validate_google_maps_credentials
 class MapsAPIException(Exception):
     def __init__(self, status_code: str, message: str = None):
         self.status_code = status_code
-        self.message = message or f"Google Maps API error: {status_code}"
+        self.message = sanitize_integration_error(message, fallback=f"Google Maps API error: {status_code}")
         super().__init__(self.message)
+
+    def to_integration_error(
+        self,
+        *,
+        operation: str = "google_maps",
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> IntegrationError:
+        """Translate this Google Maps provider exception into a canonical IntegrationError."""
+        return normalize_integration_error(
+            self,
+            provider="google_maps",
+            operation=operation,
+            error_code=self.status_code,
+            message=self.message,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+        )
 
 class CircuitBreaker:
     def __init__(self, redis_client):
