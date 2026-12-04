@@ -2746,7 +2746,9 @@ async def update_technician_availability_location(
 # GPS Processing Queue Management (Story: Create GPS processing queue)
 # ---------------------------------------------------------------------------
 
+from app.services.eta_service import ETAService
 from app.services.google_maps_client import (
+    DEFAULT_TRAFFIC_ETA_CONFIG,
     GoogleMapsClient,
     MapsAPIException,
     calculate_travel_time,
@@ -2759,9 +2761,12 @@ from app.services.google_maps_client import (
     get_google_maps_status,
     get_reverse_geocoding_config,
     get_reverse_geocoding_status,
+    get_traffic_eta_config,
+    get_traffic_eta_status,
     get_travel_time_config,
     get_travel_time_status,
     persist_job_geocoded_coordinates,
+    validate_traffic_model,
 )
 from app.celery_app import (
     GPS_QUEUE,
@@ -3272,4 +3277,127 @@ async def post_gps_travel_time_route(
         )
     except MapsAPIException as exc:
         raise _map_geocode_exception(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Traffic-Based ETA Endpoints
+# ---------------------------------------------------------------------------
+
+
+class TrafficBasedETARequest(BaseModel):
+    technician_id: Optional[str] = None
+    job_id: Optional[int] = None
+    origin_lat: Optional[float] = None
+    origin_lng: Optional[float] = None
+    dest_lat: Optional[float] = None
+    dest_lng: Optional[float] = None
+    traffic_model: str = "best_guess"
+    departure_time: str = "now"
+    allow_fallback: bool = True
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/eta/traffic/status",
+    summary="Get Traffic-Based ETA Status",
+    description="Returns canonical status contract for Add traffic-based ETA.",
+)
+def get_gps_traffic_eta_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Add traffic-based ETA."""
+    _ = authorization
+    return get_traffic_eta_status()
+
+
+@router.get(
+    "/eta/traffic/config",
+    summary="Get Traffic-Based ETA Configuration",
+    description="Returns runtime configuration, supported traffic models, and FallbackETAService rules.",
+)
+def get_gps_traffic_eta_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return traffic-based ETA configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_traffic_eta_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/eta/traffic",
+    summary="Calculate Traffic-Based ETA",
+    description="Calculates traffic-aware ETA and delay metadata for dispatch/tracking with FallbackETAService fallback.",
+)
+async def post_gps_traffic_eta_route(
+    payload: TrafficBasedETARequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Calculate traffic-based ETA either for a dispatch job/technician or explicit coordinate pair."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    try:
+        normalized_model = validate_traffic_model(payload.traffic_model)
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+    resolved_entity = payload.entity_id or (str(payload.job_id) if payload.job_id is not None else None)
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=resolved_entity,
+        correlation_id=correlation_id,
+    )
+
+    if payload.technician_id is not None and payload.job_id is not None:
+        eta_service = ETAService(db, redis_client, maps_client=client)
+        return await eta_service.calculate_traffic_based_eta(
+            technician_id=payload.technician_id,
+            job_id=payload.job_id,
+            traffic_model=normalized_model,
+            tenant_id=current_user.tenant_id,
+            allow_fallback=payload.allow_fallback,
+            correlation_id=correlation_id,
+        )
+
+    if (
+        payload.origin_lat is not None
+        and payload.origin_lng is not None
+        and payload.dest_lat is not None
+        and payload.dest_lng is not None
+    ):
+        try:
+            return await client.calculate_traffic_based_eta(
+                {"lat": payload.origin_lat, "lng": payload.origin_lng},
+                {"lat": payload.dest_lat, "lng": payload.dest_lng},
+                traffic_model=normalized_model,
+                departure_time=payload.departure_time,
+                allow_fallback=payload.allow_fallback,
+                tenant_id=current_user.tenant_id,
+                entity_id=resolved_entity,
+                correlation_id=correlation_id,
+            )
+        except MapsAPIException as exc:
+            raise _map_geocode_exception(exc) from exc
+
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail="Provide either (technician_id, job_id) or (origin_lat, origin_lng, dest_lat, dest_lng).",
+    )
 

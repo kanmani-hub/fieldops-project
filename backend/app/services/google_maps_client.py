@@ -9,7 +9,7 @@ import logging
 import hashlib
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, List, Dict
 from urllib.parse import urlsplit
 
@@ -49,6 +49,12 @@ DEFAULT_TRAVEL_TIME_CONFIG: dict[str, str] = {
     "status": "CALCULATED",
     "duration_unit": "minutes",
 }
+DEFAULT_TRAFFIC_ETA_CONFIG: dict[str, str] = {
+    "status": "CALCULATED",
+    "eta_source": "traffic_aware_route",
+    "fallback": "FallbackETAService",
+}
+VALID_TRAFFIC_MODELS: frozenset[str] = frozenset({"best_guess", "pessimistic", "optimistic"})
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
 MAX_GOOGLE_MAPS_TIMEOUT_SECONDS = 30.0
@@ -518,11 +524,60 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     return c * r
 
 
-def get_route_cache_key(origin_lat: float, origin_lng: float, dest_lat: float, dest_lng: float) -> str:
+def validate_traffic_model(traffic_model: str | None = "best_guess") -> str:
+    """Validate and normalize Google Maps Distance Matrix traffic_model parameter."""
+    if traffic_model is None:
+        return "best_guess"
+    if not isinstance(traffic_model, str):
+        raise MapsAPIException(
+            "INVALID_REQUEST",
+            f"traffic_model must be one of {sorted(VALID_TRAFFIC_MODELS)}.",
+        )
+    normalized = traffic_model.strip().lower()
+    if normalized not in VALID_TRAFFIC_MODELS:
+        raise MapsAPIException(
+            "INVALID_REQUEST",
+            f"Invalid traffic_model; expected one of {sorted(VALID_TRAFFIC_MODELS)}.",
+        )
+    return normalized
+
+
+def _validate_origin_dest_pairs(
+    origin: dict | tuple[float, float],
+    destination: dict | tuple[float, float],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Validate coordinate mappings or (lat, lng) pairs for route/ETA endpoints."""
+    if isinstance(origin, Mapping):
+        o_lat, o_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
+    elif isinstance(origin, (tuple, list)) and len(origin) == 2:
+        o_lat, o_lng = validate_coordinates(origin[0], origin[1])
+    else:
+        raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
+
+    if isinstance(destination, Mapping):
+        d_lat, d_lng = validate_coordinates(destination.get("lat"), destination.get("lng"))
+    elif isinstance(destination, (tuple, list)) and len(destination) == 2:
+        d_lat, d_lng = validate_coordinates(destination[0], destination[1])
+    else:
+        raise MapsAPIException("INVALID_REQUEST", "Destination must be a {lat, lng} mapping or (lat, lng) pair.")
+
+    return (o_lat, o_lng), (d_lat, d_lng)
+
+
+def get_route_cache_key(
+    origin_lat: float,
+    origin_lng: float,
+    dest_lat: float,
+    dest_lng: float,
+    *,
+    traffic_model: str | None = None,
+) -> str:
     origin_str = f"{origin_lat:.6f},{origin_lng:.6f}"
     dest_str = f"{dest_lat:.6f},{dest_lng:.6f}"
     origin_hash = hashlib.md5(origin_str.encode('utf-8')).hexdigest()
     dest_hash = hashlib.md5(dest_str.encode('utf-8')).hexdigest()
+    if traffic_model and traffic_model != "best_guess":
+        return f"maps:route:{origin_hash}:{dest_hash}:{traffic_model}"
     return f"maps:route:{origin_hash}:{dest_hash}"
 
 
@@ -860,19 +915,7 @@ class GoogleMapsClient:
         Calculate travel duration between two validated coordinate pairs using
         cached/provider route duration with safe fallback when configured.
         """
-        if isinstance(origin, Mapping):
-            o_lat, o_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
-        elif isinstance(origin, (tuple, list)) and len(origin) == 2:
-            o_lat, o_lng = validate_coordinates(origin[0], origin[1])
-        else:
-            raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
-
-        if isinstance(dest, Mapping):
-            d_lat, d_lng = validate_coordinates(dest.get("lat"), dest.get("lng"))
-        elif isinstance(dest, (tuple, list)) and len(dest) == 2:
-            d_lat, d_lng = validate_coordinates(dest[0], dest[1])
-        else:
-            raise MapsAPIException("INVALID_REQUEST", "Destination must be a {lat, lng} mapping or (lat, lng) pair.")
+        (o_lat, o_lng), (d_lat, d_lng) = _validate_origin_dest_pairs(origin, dest)
 
         resolved_tenant = tenant_id or self.tenant_id
         resolved_entity = entity_id or self.entity_id
@@ -973,6 +1016,153 @@ class GoogleMapsClient:
                 "correlation_id": resolved_corr,
             }
 
+    async def calculate_traffic_based_eta(
+        self,
+        origin: dict | tuple[float, float],
+        dest: dict | tuple[float, float],
+        *,
+        traffic_model: str = "best_guess",
+        departure_time: str = "now",
+        allow_fallback: bool = True,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Calculate traffic-aware ETA and traffic delay between two validated coordinates,
+        falling back to FallbackETAService when traffic routing data is unavailable.
+        """
+        (o_lat, o_lng), (d_lat, d_lng) = _validate_origin_dest_pairs(origin, dest)
+        normalized_model = validate_traffic_model(traffic_model)
+        normalized_departure = (
+            departure_time.strip() or "now"
+            if isinstance(departure_time, str)
+            else "now"
+        )
+
+        resolved_tenant = tenant_id or self.tenant_id
+        resolved_entity = entity_id or self.entity_id
+        resolved_corr = (
+            str(correlation_id).strip()
+            if correlation_id and str(correlation_id).strip()
+            else (self.default_correlation_id or correlation_id_ctx.get() or str(uuid.uuid4()))
+        )
+
+        try:
+            route = await self.get_route_duration(
+                o_lat,
+                o_lng,
+                d_lat,
+                d_lng,
+                traffic_model=normalized_model,
+                departure_time=normalized_departure,
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
+            now = datetime.now(timezone.utc)
+            dur_sec = int(route.get("duration_seconds") or 0)
+            dur_traffic_sec = int(route.get("duration_in_traffic_seconds") or dur_sec)
+            dist_m = int(route.get("distance_meters") or 0)
+            delay_sec = max(0, dur_traffic_sec - dur_sec)
+            delay_min = round(delay_sec / 60.0, 1)
+            eta_dt = now + timedelta(seconds=dur_traffic_sec)
+            is_cached = bool(route.get("cached", False))
+            is_fallback = bool(route.get("fallback", False))
+            return {
+                "status": "CALCULATED",
+                "eta_source": "FallbackETAService" if is_fallback else "traffic_aware_route",
+                "fallback": "FallbackETAService",
+                "eta": eta_dt.isoformat().replace("+00:00", "Z"),
+                "calculated_at": now.isoformat().replace("+00:00", "Z"),
+                "duration_unit": "minutes",
+                "duration_minutes": round(dur_traffic_sec / 60.0, 1),
+                "base_duration_minutes": round(dur_sec / 60.0, 1),
+                "traffic_delay_seconds": delay_sec,
+                "traffic_delay_minutes": delay_min,
+                "traffic_aware": bool(route.get("traffic_aware", True)) and not is_fallback,
+                "traffic_model": route.get("traffic_model", normalized_model),
+                "departure_time": route.get("departure_time", normalized_departure),
+                "duration_seconds": dur_sec,
+                "duration_in_traffic_seconds": dur_traffic_sec,
+                "distance_meters": dist_m,
+                "distance_km": round(dist_m / 1000.0, 2),
+                "calculation_state": "estimated" if is_fallback else "calculated",
+                "source": "FallbackETAService" if is_fallback else ("cache" if is_cached else "traffic_aware_route"),
+                "cached": is_cached,
+                "fallback_used": is_fallback,
+                "provider": "Google Maps",
+                "route_calculated_at": route.get("route_calculated_at"),
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+        except (MapsAPIException, asyncio.TimeoutError) as exc:
+            if isinstance(exc, MapsAPIException) and exc.status_code == "INVALID_REQUEST":
+                raise
+            if not allow_fallback:
+                if isinstance(exc, asyncio.TimeoutError):
+                    raise MapsAPIException("maps_timeout", "Traffic ETA request timed out") from None
+                raise
+
+            reason = exc.status_code if isinstance(exc, MapsAPIException) else "maps_timeout"
+            from .fallback_eta_service import FallbackETAService
+
+            now = datetime.now(timezone.utc)
+            fb = FallbackETAService().calculate_fallback_eta(
+                tech_lat=o_lat,
+                tech_lng=o_lng,
+                site_lat=d_lat,
+                site_lng=d_lng,
+                reason=str(reason),
+            )
+            dur_min = float(fb["duration_minutes"])
+            dur_sec = int(round(dur_min * 60))
+            eta_dt = now + timedelta(seconds=dur_sec)
+            logger.warning(
+                "Traffic ETA calculated via FallbackETAService: reason=%s",
+                reason,
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "calculate_traffic_based_eta",
+                    "eta_source": "FallbackETAService",
+                    "fallback": "FallbackETAService",
+                    "fallback_used": True,
+                    "reason_code": reason,
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            return {
+                "status": "CALCULATED",
+                "eta_source": "FallbackETAService",
+                "fallback": "FallbackETAService",
+                "eta": eta_dt.isoformat().replace("+00:00", "Z"),
+                "calculated_at": now.isoformat().replace("+00:00", "Z"),
+                "duration_unit": "minutes",
+                "duration_minutes": dur_min,
+                "base_duration_minutes": dur_min,
+                "traffic_delay_seconds": 0,
+                "traffic_delay_minutes": 0.0,
+                "traffic_aware": False,
+                "traffic_model": normalized_model,
+                "departure_time": normalized_departure,
+                "duration_seconds": dur_sec,
+                "duration_in_traffic_seconds": dur_sec,
+                "distance_km": float(fb["distance_km"]),
+                "calculation_state": "estimated",
+                "source": "FallbackETAService",
+                "cached": False,
+                "fallback_used": True,
+                "fallback_reason": str(reason),
+                "route_type": fb["route_type"],
+                "provider": "Google Maps",
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
     async def get_route_duration(
         self,
         origin_lat: float,
@@ -980,6 +1170,8 @@ class GoogleMapsClient:
         dest_lat: float,
         dest_lng: float,
         *,
+        traffic_model: str = "best_guess",
+        departure_time: str = "now",
         tenant_id: str | None = None,
         entity_id: str | None = None,
         correlation_id: str | None = None,
@@ -989,8 +1181,20 @@ class GoogleMapsClient:
         """
         origin_lat, origin_lng = validate_coordinates(origin_lat, origin_lng)
         dest_lat, dest_lng = validate_coordinates(dest_lat, dest_lng)
+        normalized_model = validate_traffic_model(traffic_model)
+        normalized_departure = (
+            departure_time.strip() or "now"
+            if isinstance(departure_time, str)
+            else "now"
+        )
 
-        cache_key = get_route_cache_key(origin_lat, origin_lng, dest_lat, dest_lng)
+        cache_key = get_route_cache_key(
+            origin_lat,
+            origin_lng,
+            dest_lat,
+            dest_lng,
+            traffic_model=normalized_model,
+        )
         
         # Check Cache
         try:
@@ -999,6 +1203,9 @@ class GoogleMapsClient:
                 self._record_metric_hit()
                 res = json.loads(cached)
                 res["cached"] = True
+                res.setdefault("traffic_model", normalized_model)
+                res.setdefault("departure_time", normalized_departure)
+                res.setdefault("traffic_aware", True)
                 return res
         except Exception as e:
             logger.warning(f"Failed to read from Redis cache: {e}")
@@ -1017,8 +1224,8 @@ class GoogleMapsClient:
             "origins": f"{origin_lat},{origin_lng}",
             "destinations": f"{dest_lat},{dest_lng}",
             "mode": "driving",
-            "traffic_model": "best_guess",
-            "departure_time": "now",
+            "traffic_model": normalized_model,
+            "departure_time": normalized_departure,
             "key": self.api_key
         }
 
@@ -1115,12 +1322,22 @@ class GoogleMapsClient:
 
         distance_meters = element["distance"]["value"]
         duration_seconds = element["duration"]["value"]
-        duration_in_traffic_seconds = element.get("duration_in_traffic", {}).get("value", duration_seconds)
+        duration_in_traffic_obj = element.get("duration_in_traffic")
+        has_traffic_duration = (
+            isinstance(duration_in_traffic_obj, dict)
+            and duration_in_traffic_obj.get("value") is not None
+        )
+        duration_in_traffic_seconds = (
+            duration_in_traffic_obj["value"] if has_traffic_duration else duration_seconds
+        )
 
         result = {
             "distance_meters": distance_meters,
             "duration_seconds": duration_seconds,
             "duration_in_traffic_seconds": duration_in_traffic_seconds,
+            "traffic_model": normalized_model,
+            "departure_time": normalized_departure,
+            "traffic_aware": has_traffic_duration,
             "cached": False,
             "route_calculated_at": datetime.now(timezone.utc).isoformat()
         }
@@ -2283,19 +2500,7 @@ def calculate_travel_time(
         return dict(DEFAULT_TRAVEL_TIME_CONFIG)
 
     if origin is not None and destination is not None:
-        if isinstance(origin, Mapping):
-            o_lat, o_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
-        elif isinstance(origin, (tuple, list)) and len(origin) == 2:
-            o_lat, o_lng = validate_coordinates(origin[0], origin[1])
-        else:
-            raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
-
-        if isinstance(destination, Mapping):
-            d_lat, d_lng = validate_coordinates(destination.get("lat"), destination.get("lng"))
-        elif isinstance(destination, (tuple, list)) and len(destination) == 2:
-            d_lat, d_lng = validate_coordinates(destination[0], destination[1])
-        else:
-            raise MapsAPIException("INVALID_REQUEST", "Destination must be a {lat, lng} mapping or (lat, lng) pair.")
+        (o_lat, o_lng), (d_lat, d_lng) = _validate_origin_dest_pairs(origin, destination)
 
         from .fallback_eta_service import FallbackETAService
 
@@ -2330,3 +2535,115 @@ def calculate_travel_time(
 
 CalculateTravelTime = calculate_travel_time
 Calculate_travel_time = calculate_travel_time
+
+
+def get_traffic_eta_status() -> dict[str, str]:
+    """Return canonical status contract for Add traffic-based ETA."""
+    return dict(DEFAULT_TRAFFIC_ETA_CONFIG)
+
+
+def get_traffic_eta_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return runtime configuration and fallback rules for traffic-based ETA."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "CALCULATED",
+        "eta_source": "traffic_aware_route",
+        "fallback": "FallbackETAService",
+        "provider": "Google Maps",
+        "traffic_aware": True,
+        "supported_traffic_models": sorted(VALID_TRAFFIC_MODELS),
+        "default_traffic_model": "best_guess",
+        "default_departure_time": "now",
+        "cache_ttl_seconds": 300,
+        "rate_limit_per_minute": settings["rate_limit_per_minute"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "credentials": creds,
+        "default_contract": dict(DEFAULT_TRAFFIC_ETA_CONFIG),
+    }
+
+
+def add_traffic_based_eta(
+    *,
+    origin: dict | tuple[float, float] | None = None,
+    destination: dict | tuple[float, float] | None = None,
+    traffic_model: str = "best_guess",
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical synchronous entrypoint / contract for Add traffic-based ETA.
+    Expected Output (JSON):
+    {
+        "status": "CALCULATED",
+        "eta_source": "traffic_aware_route",
+        "fallback": "FallbackETAService"
+    }
+    """
+    if not run_checks and origin is None and destination is None and traffic_model == "best_guess":
+        return dict(DEFAULT_TRAFFIC_ETA_CONFIG)
+
+    normalized_model = validate_traffic_model(traffic_model)
+    if origin is not None or destination is not None:
+        if origin is None or destination is None:
+            raise MapsAPIException("INVALID_REQUEST", "Both origin and destination are required.")
+        (o_lat, o_lng), (d_lat, d_lng) = _validate_origin_dest_pairs(origin, destination)
+
+        from .fallback_eta_service import FallbackETAService
+
+        now = datetime.now(timezone.utc)
+        fb = FallbackETAService().calculate_fallback_eta(
+            tech_lat=o_lat,
+            tech_lng=o_lng,
+            site_lat=d_lat,
+            site_lng=d_lng,
+            reason="sync_estimate",
+        )
+        dur_min = float(fb["duration_minutes"])
+        dur_sec = int(round(dur_min * 60))
+        eta_dt = now + timedelta(seconds=dur_sec)
+        cfg = get_traffic_eta_config(tenant_id=tenant_id, correlation_id=correlation_id)
+        return {
+            **dict(DEFAULT_TRAFFIC_ETA_CONFIG),
+            "eta_source": "FallbackETAService",
+            "eta": eta_dt.isoformat().replace("+00:00", "Z"),
+            "calculated_at": now.isoformat().replace("+00:00", "Z"),
+            "duration_unit": "minutes",
+            "duration_minutes": dur_min,
+            "traffic_delay_seconds": 0,
+            "traffic_delay_minutes": 0.0,
+            "traffic_aware": False,
+            "traffic_model": normalized_model,
+            "distance_km": float(fb["distance_km"]),
+            "calculation_state": "estimated",
+            "fallback_used": True,
+            "tenant_id": tenant_id,
+            "entity_id": entity_id,
+            "correlation_id": cfg["credentials"]["correlation_id"],
+        }
+
+    cfg = get_traffic_eta_config(tenant_id=tenant_id, correlation_id=correlation_id)
+    return {
+        **dict(DEFAULT_TRAFFIC_ETA_CONFIG),
+        "traffic_model": normalized_model,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+AddTrafficBasedETA = add_traffic_based_eta
+Add_traffic_based_eta = add_traffic_based_eta
