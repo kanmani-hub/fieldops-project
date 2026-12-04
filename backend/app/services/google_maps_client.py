@@ -54,6 +54,10 @@ DEFAULT_TRAFFIC_ETA_CONFIG: dict[str, str] = {
     "eta_source": "traffic_aware_route",
     "fallback": "FallbackETAService",
 }
+DEFAULT_ROUTE_OPTIMIZATION_CONFIG: dict[str, str] = {
+    "status": "PROPOSED",
+    "result": "optimized_route",
+}
 VALID_TRAFFIC_MODELS: frozenset[str] = frozenset({"best_guess", "pessimistic", "optimistic"})
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
@@ -1162,6 +1166,82 @@ class GoogleMapsClient:
                 "entity_id": resolved_entity,
                 "correlation_id": resolved_corr,
             }
+
+    async def get_route_signals_batch(
+        self,
+        origin: dict | tuple[float, float],
+        destinations: List[dict],
+        *,
+        traffic_model: str = "best_guess",
+        allow_fallback: bool = True,
+        reverse_direction: bool = False,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> List[dict[str, Any]]:
+        """
+        Fetch pure map distance and travel-time signals for candidate stops without
+        embedding domain assignment, SLA, or emergency rules inside the map provider.
+        """
+        if isinstance(origin, Mapping):
+            o_lat, o_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
+        elif isinstance(origin, (tuple, list)) and len(origin) == 2:
+            o_lat, o_lng = validate_coordinates(origin[0], origin[1])
+        else:
+            raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
+
+        normalized_model = validate_traffic_model(traffic_model)
+        if not destinations:
+            return []
+
+        resolved_tenant = tenant_id or self.tenant_id
+        resolved_corr = (
+            str(correlation_id).strip()
+            if correlation_id and str(correlation_id).strip()
+            else (self.default_correlation_id or correlation_id_ctx.get() or str(uuid.uuid4()))
+        )
+
+        # Validate all destination coordinates up front so malformed stops fail deterministically.
+        validated_stops: list[tuple[str, float, float]] = []
+        for idx, dest in enumerate(destinations):
+            if not isinstance(dest, Mapping):
+                raise MapsAPIException("INVALID_REQUEST", "Each route destination must be a mapping.")
+            d_lat, d_lng = validate_coordinates(dest.get("lat"), dest.get("lng"))
+            stop_id = str(dest.get("stop_id") if dest.get("stop_id") is not None else idx)
+            validated_stops.append((stop_id, d_lat, d_lng))
+
+        signals: List[dict[str, Any]] = []
+        for stop_id, d_lat, d_lng in validated_stops:
+            leg_origin = (d_lat, d_lng) if reverse_direction else (o_lat, o_lng)
+            leg_dest = (o_lat, o_lng) if reverse_direction else (d_lat, d_lng)
+            eta_res = await self.calculate_traffic_based_eta(
+                leg_origin,
+                leg_dest,
+                traffic_model=normalized_model,
+                allow_fallback=allow_fallback,
+                tenant_id=resolved_tenant,
+                entity_id=entity_id or stop_id,
+                correlation_id=resolved_corr,
+            )
+            signals.append(
+                {
+                    "stop_id": stop_id,
+                    "distance_km": float(eta_res["distance_km"]),
+                    "duration_minutes": float(eta_res["duration_minutes"]),
+                    "base_duration_minutes": float(eta_res["base_duration_minutes"]),
+                    "traffic_delay_minutes": float(eta_res["traffic_delay_minutes"]),
+                    "traffic_aware": bool(eta_res["traffic_aware"]),
+                    "traffic_model": eta_res["traffic_model"],
+                    "source": eta_res["source"],
+                    "cached": bool(eta_res["cached"]),
+                    "fallback_used": bool(eta_res["fallback_used"]),
+                    "fallback_reason": eta_res.get("fallback_reason"),
+                    "tenant_id": resolved_tenant,
+                    "entity_id": entity_id or stop_id,
+                    "correlation_id": resolved_corr,
+                }
+            )
+        return signals
 
     async def get_route_duration(
         self,
@@ -2647,3 +2727,106 @@ def add_traffic_based_eta(
 
 AddTrafficBasedETA = add_traffic_based_eta
 Add_traffic_based_eta = add_traffic_based_eta
+
+
+def get_route_optimization_status() -> dict[str, str]:
+    """Return canonical status contract for Add route optimization."""
+    return dict(DEFAULT_ROUTE_OPTIMIZATION_CONFIG)
+
+
+def get_route_optimization_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return runtime configuration and boundary ownership rules for route optimization."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "PROPOSED",
+        "result": "optimized_route",
+        "provider": "Google Maps",
+        "signal_sources": ["distance_km", "duration_minutes", "traffic_delay_minutes"],
+        "domain_rules_owner": "FieldOpsDomainServices",
+        "mutates_assignments": False,
+        "supported_traffic_models": sorted(VALID_TRAFFIC_MODELS),
+        "fallback": "FallbackETAService",
+        "rate_limit_per_minute": settings["rate_limit_per_minute"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "credentials": creds,
+        "default_contract": dict(DEFAULT_ROUTE_OPTIMIZATION_CONFIG),
+    }
+
+
+def add_route_optimization(
+    *,
+    origin: dict | tuple[float, float] | None = None,
+    stops: List[dict] | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical synchronous entrypoint / contract for Add route optimization.
+    Expected Output (JSON):
+    {
+        "status": "PROPOSED",
+        "result": "optimized_route"
+    }
+    """
+    if not run_checks and origin is None and stops is None:
+        return dict(DEFAULT_ROUTE_OPTIMIZATION_CONFIG)
+
+    validated_origin = None
+    if origin is not None:
+        if isinstance(origin, Mapping):
+            validated_origin = validate_coordinates(origin.get("lat"), origin.get("lng"))
+        elif isinstance(origin, (tuple, list)) and len(origin) == 2:
+            validated_origin = validate_coordinates(origin[0], origin[1])
+        else:
+            raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
+
+    validated_stops = []
+    if stops is not None:
+        if not isinstance(stops, list):
+            raise MapsAPIException("INVALID_REQUEST", "Stops must be a list of coordinate mappings.")
+        for idx, stop in enumerate(stops):
+            if not isinstance(stop, Mapping):
+                raise MapsAPIException("INVALID_REQUEST", "Each stop must be a mapping.")
+            s_lat, s_lng = validate_coordinates(stop.get("lat"), stop.get("lng"))
+            validated_stops.append(
+                {
+                    "stop_id": str(stop.get("stop_id") if stop.get("stop_id") is not None else idx),
+                    "lat": s_lat,
+                    "lng": s_lng,
+                }
+            )
+
+    if validated_origin is not None and validated_stops:
+        o_lat, o_lng = validated_origin
+        validated_stops.sort(
+            key=lambda s: (round(haversine_distance(o_lat, o_lng, s["lat"], s["lng"]), 6), s["stop_id"])
+        )
+
+    cfg = get_route_optimization_config(tenant_id=tenant_id, correlation_id=correlation_id)
+    return {
+        **dict(DEFAULT_ROUTE_OPTIMIZATION_CONFIG),
+        "proposed_only": True,
+        "mutations_applied": False,
+        "optimized_route": validated_stops,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+AddRouteOptimization = add_route_optimization
+Add_route_optimization = add_route_optimization

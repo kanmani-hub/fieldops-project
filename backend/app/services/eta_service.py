@@ -7,18 +7,25 @@ from fastapi import HTTPException, status
 
 from .. import models
 from ..services.ola_map_client import OlaMapsClient, MapsAPIException
+from .distance import DistanceScoringService
 from .google_maps_client import (
+    DEFAULT_ROUTE_OPTIMIZATION_CONFIG,
     DEFAULT_TRAFFIC_ETA_CONFIG,
     DEFAULT_TRAVEL_TIME_CONFIG,
     VALID_TRAFFIC_MODELS,
     GoogleMapsClient,
     MapsAPIException as GoogleMapsAPIException,
+    AddRouteOptimization,
+    Add_route_optimization,
     AddTrafficBasedETA,
     Add_traffic_based_eta,
     CalculateTravelTime,
     Calculate_travel_time,
+    add_route_optimization,
     add_traffic_based_eta,
     calculate_travel_time,
+    get_route_optimization_config,
+    get_route_optimization_status,
     get_traffic_eta_config,
     get_traffic_eta_status,
     get_travel_time_config,
@@ -644,6 +651,563 @@ class ETAService:
             "technician_id": str(technician_id),
             "job_id": str(job_id),
             "correlation_id": eta_res.get("correlation_id") or resolved_corr,
+        }
+
+    async def propose_optimized_route(
+        self,
+        *,
+        technician_id: Optional[str] = None,
+        job_ids: Optional[List[int]] = None,
+        job_id: Optional[int] = None,
+        candidate_technician_ids: Optional[List[str | int]] = None,
+        traffic_model: str = "best_guess",
+        allow_fallback: bool = True,
+        tenant_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Propose an optimized route without mutating authoritative assignments."""
+        gmaps = self.maps if isinstance(self.maps, GoogleMapsClient) else GoogleMapsClient(self.redis)
+        optimizer = RouteOptimizationService(self.db, self.redis, maps_client=gmaps)
+        if technician_id is not None and job_ids is not None:
+            return await optimizer.propose_route_for_technician(
+                technician_id=technician_id,
+                job_ids=job_ids,
+                traffic_model=traffic_model,
+                allow_fallback=allow_fallback,
+                tenant_id=tenant_id,
+                correlation_id=correlation_id,
+            )
+        if job_id is not None:
+            return await optimizer.propose_technician_route_for_job(
+                job_id=job_id,
+                candidate_technician_ids=candidate_technician_ids,
+                traffic_model=traffic_model,
+                allow_fallback=allow_fallback,
+                tenant_id=tenant_id,
+                correlation_id=correlation_id,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Provide (technician_id, job_ids) or job_id for route optimization.",
+        )
+
+
+class RouteOptimizationService:
+    """
+    Domain-layer route selection and stop ordering service.
+    Uses DistanceScoringService and GoogleMapsClient strictly as map-signal providers
+    while keeping availability, assignment, SLA, and emergency rules in FieldOps.
+    Never mutates Job or Technician rows.
+    """
+
+    TERMINAL_JOB_STATUSES = frozenset({"COMPLETED", "CLOSED", "CANCELLED", "CANCELED"})
+    AVAILABLE_DISPATCH_STATUSES = frozenset({"AVAILABLE", "ONLINE"})
+    ACTIVE_ROUTE_STATUSES = frozenset({"AVAILABLE", "ONLINE", "ASSIGNED", "ACTIVE", "EN_ROUTE"})
+    UNAVAILABLE_STATUSES = frozenset({"OFFLINE", "UNAVAILABLE", "INACTIVE", "DEACTIVATED", "BREAK"})
+    PRIORITY_WEIGHTS = {
+        "EMERGENCY": 0,
+        "CRITICAL": 0,
+        "HIGH": 1,
+        "MEDIUM": 2,
+        "NORMAL": 2,
+        "LOW": 3,
+    }
+
+    def __init__(
+        self,
+        db,
+        redis_client,
+        maps_client: Optional[GoogleMapsClient] = None,
+        distance_service: Optional[DistanceScoringService] = None,
+    ):
+        self.db = db
+        self.redis = redis_client
+        self.maps = maps_client if maps_client is not None else GoogleMapsClient(redis_client)
+        self.distance_service = distance_service if distance_service is not None else DistanceScoringService()
+
+    def _resolve_technician(self, tech_identifier: str | int) -> Optional[models.Technician]:
+        tech = self.db.query(models.Technician).filter(
+            models.Technician.tech_id == str(tech_identifier)
+        ).first()
+        if tech is None:
+            try:
+                numeric_id = int(tech_identifier)
+                tech = self.db.query(models.Technician).filter(
+                    models.Technician.technician_id == numeric_id
+                ).first()
+            except (TypeError, ValueError):
+                pass
+        return tech
+
+    def _resolve_technician_coords(
+        self,
+        tech: models.Technician,
+        now_utc: datetime,
+    ) -> Optional[tuple[float, float]]:
+        keys = [k for k in (tech.tech_id, str(tech.technician_id)) if k]
+        for key in keys:
+            latest_gps = (
+                self.db.query(models.GPSPing)
+                .filter(models.GPSPing.technician_id == key)
+                .order_by(models.GPSPing.timestamp.desc())
+                .first()
+            )
+            if latest_gps is not None and latest_gps.timestamp is not None:
+                ping_time = (
+                    latest_gps.timestamp.replace(tzinfo=timezone.utc)
+                    if latest_gps.timestamp.tzinfo is None
+                    else latest_gps.timestamp.astimezone(timezone.utc)
+                )
+                age = (now_utc - ping_time).total_seconds()
+                if 0 <= age <= 300:
+                    try:
+                        return validate_coordinates(latest_gps.latitude, latest_gps.longitude)
+                    except GoogleMapsAPIException:
+                        pass
+
+        if tech.latitude is not None and tech.longitude is not None:
+            try:
+                return validate_coordinates(tech.latitude, tech.longitude)
+            except GoogleMapsAPIException:
+                return None
+        return None
+
+    @classmethod
+    def _sla_sort_fields(cls, job: models.Job, now_utc: datetime) -> tuple[int, float, int, bool, bool]:
+        priority_upper = str(getattr(job, "priority", "") or "MEDIUM").strip().upper()
+        is_emergency = priority_upper in {"EMERGENCY", "CRITICAL"}
+        priority_rank = cls.PRIORITY_WEIGHTS.get(priority_upper, 2)
+
+        sla_dl = getattr(job, "sla_deadline", None)
+        if sla_dl is not None:
+            sla_aware = (
+                sla_dl.replace(tzinfo=timezone.utc)
+                if sla_dl.tzinfo is None
+                else sla_dl.astimezone(timezone.utc)
+            )
+            remaining_sec = (sla_aware - now_utc).total_seconds()
+            sla_breached = remaining_sec <= 0
+            if sla_breached:
+                sla_bucket = 0
+            elif remaining_sec <= 7200:
+                sla_bucket = 1
+            else:
+                sla_bucket = 2
+            sla_epoch = sla_aware.timestamp()
+        else:
+            sla_breached = False
+            sla_bucket = 3
+            sla_epoch = float("inf")
+
+        # Emergency stops lead tier 0, urgent/breached SLA next, then remaining SLA & priority.
+        tier = 0 if is_emergency else (1 if sla_bucket <= 1 else (2 if sla_bucket == 2 else 3))
+        return tier, sla_epoch, priority_rank, is_emergency, sla_breached
+
+    def _record_optimization_metric(self, mode: str, fallback_used: bool) -> None:
+        if not self.redis:
+            return
+        try:
+            self.redis.incr(f"metrics:route_optimization_total:{mode}")
+            if fallback_used:
+                self.redis.incr("metrics:route_optimization_fallback_total")
+        except Exception:
+            pass
+
+    async def propose_route_for_technician(
+        self,
+        *,
+        technician_id: str | int,
+        job_ids: List[int],
+        traffic_model: str = "best_guess",
+        allow_fallback: bool = True,
+        tenant_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Deterministically order a technician's stops using authoritative job/SLA/emergency
+        rules and map distance/travel-time signals, returning a non-mutating proposal.
+        """
+        try:
+            normalized_model = validate_traffic_model(traffic_model)
+        except GoogleMapsAPIException as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=exc.message) from exc
+
+        if not job_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="At least one job_id is required for route optimization.",
+            )
+
+        resolved_corr = correlation_id or str(uuid.uuid4())
+        tech = self._resolve_technician(technician_id)
+        if not tech:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Technician not found: {technician_id}",
+            )
+
+        if tenant_id is not None and str(tech.tenant_id) != str(tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tenant mismatch or access denied",
+            )
+
+        now_utc = datetime.now(timezone.utc)
+        tech_coords = self._resolve_technician_coords(tech, now_utc)
+        if tech_coords is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Technician location coordinates unavailable.",
+            )
+
+        unique_job_ids = list(dict.fromkeys(int(jid) for jid in job_ids))
+        jobs_by_id: dict[int, models.Job] = {}
+        for jid in unique_job_ids:
+            job = self.db.query(models.Job).filter(models.Job.id == jid).first()
+            if not job:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Job not found: {jid}",
+                )
+            if str(job.tenant_id) != str(tech.tenant_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Tenant mismatch or access denied",
+                )
+            jobs_by_id[jid] = job
+
+        tech_status_norm = str(getattr(tech, "technician_status", "") or "").strip().upper()
+        current_jobs = max(0, int(getattr(tech, "current_jobs", 0) or 0))
+        max_jobs = min(max(1, int(getattr(tech, "max_jobs", 5) or 5)), 5)
+        remaining_capacity = max(0, max_jobs - current_jobs)
+
+        eligible_jobs: list[models.Job] = []
+        excluded_jobs: list[dict[str, Any]] = []
+        new_unassigned_allocated = 0
+
+        for jid in sorted(unique_job_ids):
+            job = jobs_by_id[jid]
+            job_status = str(getattr(job, "status", "") or "").strip().upper()
+            if job_status in self.TERMINAL_JOB_STATUSES:
+                excluded_jobs.append({"job_id": jid, "reason": "terminal_job_status"})
+                continue
+
+            if job.assigned_technician_id is not None and int(job.assigned_technician_id) != int(tech.technician_id):
+                excluded_jobs.append({"job_id": jid, "reason": "assigned_to_other_technician"})
+                continue
+
+            is_already_assigned_to_tech = (
+                job.assigned_technician_id is not None
+                and int(job.assigned_technician_id) == int(tech.technician_id)
+            )
+
+            if tech_status_norm in self.UNAVAILABLE_STATUSES or (
+                not is_already_assigned_to_tech and tech_status_norm not in self.ACTIVE_ROUTE_STATUSES
+            ):
+                excluded_jobs.append({"job_id": jid, "reason": "technician_unavailable"})
+                continue
+
+            if not is_already_assigned_to_tech:
+                if new_unassigned_allocated >= remaining_capacity:
+                    excluded_jobs.append({"job_id": jid, "reason": "at_max_capacity"})
+                    continue
+                new_unassigned_allocated += 1
+
+            try:
+                validate_coordinates(job.site_latitude, job.site_longitude)
+            except GoogleMapsAPIException:
+                excluded_jobs.append({"job_id": jid, "reason": "missing_or_invalid_job_coordinates"})
+                continue
+
+            eligible_jobs.append(job)
+
+        ordered_stops: list[dict[str, Any]] = []
+        fallback_used = False
+        fallback_reasons: set[str] = set()
+        total_distance_km = 0.0
+        total_duration_minutes = 0.0
+        cur_lat, cur_lng = tech_coords
+        remaining = list(eligible_jobs)
+        stop_order = 1
+
+        while remaining:
+            stop_inputs = [
+                {
+                    "stop_id": str(j.id),
+                    "lat": float(j.site_latitude),
+                    "lng": float(j.site_longitude),
+                }
+                for j in remaining
+            ]
+            signals = await self.distance_service.calculate_route_signals(
+                (cur_lat, cur_lng),
+                stop_inputs,
+                self.redis,
+                traffic_model=normalized_model,
+                allow_fallback=allow_fallback,
+                tenant_id=str(tech.tenant_id),
+                entity_id=str(tech.tech_id or tech.technician_id),
+                correlation_id=resolved_corr,
+                maps_client=self.maps,
+            )
+            signals_by_id = {s["stop_id"]: s for s in signals}
+
+            def _stop_rank(candidate_job: models.Job):
+                tier, sla_epoch, prio_rank, _, _ = self._sla_sort_fields(candidate_job, now_utc)
+                sig = signals_by_id[str(candidate_job.id)]
+                return (
+                    tier,
+                    sla_epoch,
+                    prio_rank,
+                    float(sig["duration_minutes"]),
+                    float(sig["distance_km"]),
+                    int(candidate_job.id),
+                )
+
+            chosen = min(remaining, key=_stop_rank)
+            chosen_sig = signals_by_id[str(chosen.id)]
+            tier, _, _, is_emergency, sla_breached = self._sla_sort_fields(chosen, now_utc)
+
+            if chosen_sig.get("fallback_used"):
+                fallback_used = True
+                if chosen_sig.get("fallback_reason"):
+                    fallback_reasons.add(str(chosen_sig["fallback_reason"]))
+
+            total_distance_km = round(total_distance_km + float(chosen_sig["distance_km"]), 2)
+            total_duration_minutes = round(total_duration_minutes + float(chosen_sig["duration_minutes"]), 1)
+
+            ordered_stops.append(
+                {
+                    "sequence": stop_order,
+                    "job_id": int(chosen.id),
+                    "priority": str(chosen.priority or "MEDIUM").upper(),
+                    "is_emergency": is_emergency,
+                    "sla_breached": sla_breached,
+                    "sla_deadline": chosen.sla_deadline.isoformat() if chosen.sla_deadline else None,
+                    "priority_tier": tier,
+                    "already_assigned": chosen.assigned_technician_id == tech.technician_id,
+                    "leg_distance_km": round(float(chosen_sig["distance_km"]), 2),
+                    "leg_duration_minutes": round(float(chosen_sig["duration_minutes"]), 1),
+                    "cumulative_distance_km": total_distance_km,
+                    "cumulative_duration_minutes": total_duration_minutes,
+                    "traffic_delay_minutes": float(chosen_sig["traffic_delay_minutes"]),
+                    "signal_source": chosen_sig["source"],
+                    "fallback_used": bool(chosen_sig["fallback_used"]),
+                }
+            )
+            cur_lat = float(chosen.site_latitude)
+            cur_lng = float(chosen.site_longitude)
+            remaining.remove(chosen)
+            stop_order += 1
+
+        self._record_optimization_metric("technician_multi_stop", fallback_used)
+        return {
+            **dict(DEFAULT_ROUTE_OPTIMIZATION_CONFIG),
+            "mode": "technician_multi_stop",
+            "proposed_only": True,
+            "mutations_applied": False,
+            "technician_id": str(tech.tech_id or tech.technician_id),
+            "technician_status": tech.technician_status,
+            "current_jobs": current_jobs,
+            "max_jobs": max_jobs,
+            "total_stops": len(ordered_stops),
+            "total_distance_km": total_distance_km,
+            "total_duration_minutes": total_duration_minutes,
+            "traffic_model": normalized_model,
+            "fallback_used": fallback_used,
+            "fallback_reasons": sorted(fallback_reasons),
+            "optimized_route": ordered_stops,
+            "excluded_jobs": excluded_jobs,
+            "tenant_id": str(tech.tenant_id),
+            "entity_id": str(tech.tech_id or tech.technician_id),
+            "correlation_id": resolved_corr,
+        }
+
+    async def propose_technician_route_for_job(
+        self,
+        *,
+        job_id: int,
+        candidate_technician_ids: Optional[List[str | int]] = None,
+        traffic_model: str = "best_guess",
+        allow_fallback: bool = True,
+        tenant_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Deterministically rank eligible technicians for a job using authoritative
+        availability, capacity, SLA/emergency rules and map distance/travel-time signals.
+        """
+        try:
+            normalized_model = validate_traffic_model(traffic_model)
+        except GoogleMapsAPIException as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=exc.message) from exc
+
+        resolved_corr = correlation_id or str(uuid.uuid4())
+        job = self.db.query(models.Job).filter(models.Job.id == job_id).first()
+        if not job:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+
+        if tenant_id is not None and str(job.tenant_id) != str(tenant_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant mismatch or access denied")
+
+        job_status = str(getattr(job, "status", "") or "").strip().upper()
+        if job_status in self.TERMINAL_JOB_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Cannot optimize route for terminal job status: {job.status}",
+            )
+
+        try:
+            job_lat, job_lng = validate_coordinates(job.site_latitude, job.site_longitude)
+        except GoogleMapsAPIException as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=exc.message) from exc
+
+        now_utc = datetime.now(timezone.utc)
+        tier, _, _, is_emergency, sla_breached = self._sla_sort_fields(job, now_utc)
+
+        excluded_candidates: list[dict[str, Any]] = []
+        if candidate_technician_ids is not None:
+            candidates = []
+            seen_pks: set[int] = set()
+            for cand_id in candidate_technician_ids:
+                tech = self._resolve_technician(cand_id)
+                if not tech:
+                    excluded_candidates.append({"technician_id": str(cand_id), "reason": "not_found"})
+                    continue
+                if str(tech.tenant_id) != str(job.tenant_id):
+                    excluded_candidates.append({"technician_id": str(cand_id), "reason": "tenant_mismatch"})
+                    continue
+                if tech.technician_id not in seen_pks:
+                    seen_pks.add(tech.technician_id)
+                    candidates.append(tech)
+        else:
+            candidates = (
+                self.db.query(models.Technician)
+                .filter(models.Technician.tenant_id == job.tenant_id)
+                .order_by(models.Technician.technician_id.asc())
+                .all()
+            )
+
+        eligible_techs: list[tuple[models.Technician, tuple[float, float]]] = []
+        for tech in candidates:
+            cand_key = str(tech.tech_id or tech.technician_id)
+            tech_status_norm = str(getattr(tech, "technician_status", "") or "").strip().upper()
+            is_assigned_here = (
+                job.assigned_technician_id is not None
+                and int(job.assigned_technician_id) == int(tech.technician_id)
+            )
+            current_jobs = max(0, int(getattr(tech, "current_jobs", 0) or 0))
+            max_jobs = min(max(1, int(getattr(tech, "max_jobs", 5) or 5)), 5)
+
+            if is_assigned_here:
+                if tech_status_norm in {"OFFLINE", "DEACTIVATED"}:
+                    excluded_candidates.append({"technician_id": cand_key, "reason": "technician_offline"})
+                    continue
+            else:
+                if tech_status_norm not in self.AVAILABLE_DISPATCH_STATUSES:
+                    excluded_candidates.append({"technician_id": cand_key, "reason": "not_available"})
+                    continue
+                if current_jobs >= max_jobs:
+                    excluded_candidates.append({"technician_id": cand_key, "reason": "workload_limit_reached"})
+                    continue
+
+            coords = self._resolve_technician_coords(tech, now_utc)
+            if coords is None:
+                excluded_candidates.append({"technician_id": cand_key, "reason": "missing_or_invalid_coordinates"})
+                continue
+
+            eligible_techs.append((tech, coords))
+
+        fallback_used = False
+        fallback_reasons: set[str] = set()
+        ranked_route: list[dict[str, Any]] = []
+
+        if eligible_techs:
+            stops = [
+                {
+                    "stop_id": str(t.tech_id or t.technician_id),
+                    "lat": c[0],
+                    "lng": c[1],
+                }
+                for t, c in eligible_techs
+            ]
+            signals = await self.distance_service.calculate_route_signals(
+                (job_lat, job_lng),
+                stops,
+                self.redis,
+                traffic_model=normalized_model,
+                allow_fallback=allow_fallback,
+                reverse_direction=True,
+                tenant_id=str(job.tenant_id),
+                entity_id=str(job.id),
+                correlation_id=resolved_corr,
+                maps_client=self.maps,
+            )
+            signals_by_id = {s["stop_id"]: s for s in signals}
+
+            for tech, _coords in eligible_techs:
+                cand_key = str(tech.tech_id or tech.technician_id)
+                sig = signals_by_id[cand_key]
+                is_assigned_here = (
+                    job.assigned_technician_id is not None
+                    and int(job.assigned_technician_id) == int(tech.technician_id)
+                )
+                if sig.get("fallback_used"):
+                    fallback_used = True
+                    if sig.get("fallback_reason"):
+                        fallback_reasons.add(str(sig["fallback_reason"]))
+                ranked_route.append(
+                    {
+                        "technician_id": cand_key,
+                        "technician_pk": int(tech.technician_id),
+                        "technician_status": tech.technician_status,
+                        "current_jobs": max(0, int(getattr(tech, "current_jobs", 0) or 0)),
+                        "max_jobs": min(max(1, int(getattr(tech, "max_jobs", 5) or 5)), 5),
+                        "already_assigned_to_job": is_assigned_here,
+                        "distance_km": round(float(sig["distance_km"]), 2),
+                        "duration_minutes": round(float(sig["duration_minutes"]), 1),
+                        "traffic_delay_minutes": float(sig["traffic_delay_minutes"]),
+                        "distance_score": float(sig["distance_score"]),
+                        "signal_source": sig["source"],
+                        "fallback_used": bool(sig["fallback_used"]),
+                    }
+                )
+
+            ranked_route.sort(
+                key=lambda item: (
+                    0 if item["already_assigned_to_job"] else 1,
+                    float(item["duration_minutes"]),
+                    float(item["distance_km"]),
+                    int(item["current_jobs"]),
+                    str(item["technician_id"]),
+                )
+            )
+            for idx, item in enumerate(ranked_route, start=1):
+                item["rank"] = idx
+
+        self._record_optimization_metric("job_dispatch_selection", fallback_used)
+        return {
+            **dict(DEFAULT_ROUTE_OPTIMIZATION_CONFIG),
+            "mode": "job_dispatch_selection",
+            "proposed_only": True,
+            "mutations_applied": False,
+            "job_id": int(job.id),
+            "priority": str(job.priority or "MEDIUM").upper(),
+            "is_emergency": is_emergency,
+            "sla_breached": sla_breached,
+            "sla_deadline": job.sla_deadline.isoformat() if job.sla_deadline else None,
+            "priority_tier": tier,
+            "already_assigned": job.assigned_technician_id is not None,
+            "assigned_technician_id": job.assigned_technician_id,
+            "recommended_technician": ranked_route[0] if ranked_route else None,
+            "optimized_route": ranked_route,
+            "excluded_candidates": excluded_candidates,
+            "traffic_model": normalized_model,
+            "fallback_used": fallback_used,
+            "fallback_reasons": sorted(fallback_reasons),
+            "tenant_id": str(job.tenant_id),
+            "entity_id": str(job.id),
+            "correlation_id": resolved_corr,
         }
 
 # ---------------------------------------------------------------------------
