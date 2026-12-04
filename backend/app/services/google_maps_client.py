@@ -71,6 +71,32 @@ DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG: dict[str, str] = {
     "status": "PROPOSED",
     "route": "ordered_job_sequence",
 }
+DEFAULT_MAPS_QUOTA_MONITORING_CONFIG: dict[str, Any] = {
+    "status": "MONITORED",
+    "metrics": [
+        "api_calls",
+        "cache_hits",
+        "latency",
+        "rate_limit_failures",
+    ],
+}
+DEFAULT_QUOTA_PRESSURE_ALERT_THRESHOLD = 3
+_VALID_METRIC_OPERATIONS: frozenset[str] = frozenset(
+    {"distance_matrix", "distance", "geocode", "reverse_geocode", "route_matrix", "unknown"}
+)
+_VALID_METRIC_FAILURE_REASONS: frozenset[str] = frozenset(
+    {
+        "rate_limit",
+        "rate_limit_429",
+        "quota_exceeded",
+        "timeout",
+        "http_error",
+        "circuit_breaker",
+        "missing_api_key",
+        "network_error",
+        "api_error",
+    }
+)
 VALID_TRAFFIC_MODELS: frozenset[str] = frozenset({"best_guess", "pessimistic", "optimistic"})
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
@@ -651,21 +677,114 @@ class GoogleMapsClient:
             correlation_id=correlation_id,
         )
 
-    def _record_metric_call(self):
+    def _record_metric_call(self, *, operation: str = "distance_matrix"):
+        safe_op = operation if operation in _VALID_METRIC_OPERATIONS else "unknown"
         try:
+            if self.redis is None:
+                return
             self.redis.incr("metrics:maps_api_calls_total")
+            self.redis.incr(f"metrics:maps_api_calls_by_op:{safe_op}")
         except Exception:
             pass
 
-    def _record_metric_hit(self):
+    def _record_metric_hit(self, *, operation: str = "distance_matrix"):
+        safe_op = operation if operation in _VALID_METRIC_OPERATIONS else "unknown"
         try:
+            if self.redis is None:
+                return
             self.redis.incr("metrics:maps_api_cache_hits")
+            self.redis.incr(f"metrics:maps_api_cache_hits_by_op:{safe_op}")
         except Exception:
             pass
 
     def _record_metric_latency(self, latency: float):
         try:
-            self.redis.incrbyfloat("metrics:maps_api_latency_seconds", latency)
+            if self.redis is None:
+                return
+            safe_latency = max(0.0, float(latency))
+            self.redis.incrbyfloat("metrics:maps_api_latency_seconds", safe_latency)
+            self.redis.incr("metrics:maps_api_latency_count")
+            try:
+                cur_max = float(self.redis.get("metrics:maps_api_latency_max_seconds") or 0.0)
+                if safe_latency > cur_max:
+                    self.redis.setex("metrics:maps_api_latency_max_seconds", 86400, f"{safe_latency:.6f}")
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _reset_consecutive_rate_limit(self):
+        try:
+            if self.redis is not None:
+                self.redis.setex("metrics:maps_api_rate_limit_consecutive", 300, "0")
+        except Exception:
+            pass
+
+    def _record_metric_failure(
+        self,
+        reason: str,
+        *,
+        operation: str = "distance_matrix",
+        is_rate_limit: bool = False,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ):
+        """
+        Record bounded Maps provider failure telemetry without sensitive coordinate/PII labels,
+        raising an alert when sustained rate-limit or quota pressure is observed.
+        """
+        safe_op = operation if operation in _VALID_METRIC_OPERATIONS else "unknown"
+        safe_reason = reason if reason in _VALID_METRIC_FAILURE_REASONS else "api_error"
+        rate_limited = is_rate_limit or safe_reason in {"rate_limit", "rate_limit_429", "quota_exceeded"}
+        resolved_tenant = tenant_id or self.tenant_id
+        resolved_entity = entity_id or self.entity_id
+        resolved_corr = (
+            correlation_id
+            or self.default_correlation_id
+            or correlation_id_ctx.get()
+            or str(uuid.uuid4())
+        )
+        if self.redis is None:
+            return
+        try:
+            self.redis.incr("metrics:maps_api_failures_total")
+            self.redis.incr(f"metrics:maps_api_failures_by_op:{safe_op}")
+            self.redis.incr(f"metrics:maps_api_failures_by_reason:{safe_reason}")
+            if not rate_limited:
+                return
+
+            rl_total = int(self.redis.incr("metrics:maps_api_rate_limit_failures") or 1)
+            consecutive = int(self.redis.incr("metrics:maps_api_rate_limit_consecutive") or 1)
+            try:
+                threshold = max(
+                    2,
+                    int(os.getenv("GOOGLE_MAPS_QUOTA_ALERT_THRESHOLD", DEFAULT_QUOTA_PRESSURE_ALERT_THRESHOLD)),
+                )
+            except (TypeError, ValueError):
+                threshold = DEFAULT_QUOTA_PRESSURE_ALERT_THRESHOLD
+
+            if rl_total >= threshold or consecutive >= threshold:
+                self.redis.setex("metrics:maps_quota_pressure_active", 300, "1")
+                self.redis.incr("metrics:maps_quota_pressure_alerts_total")
+                logger.warning(
+                    "Google Maps sustained quota/rate-limit pressure detected: reason=%s failures=%s threshold=%s",
+                    safe_reason,
+                    rl_total,
+                    threshold,
+                    extra={
+                        "provider": "Google Maps",
+                        "operation": safe_op,
+                        "alert_type": "quota_pressure",
+                        "reason_code": safe_reason,
+                        "rate_limit_failures": rl_total,
+                        "consecutive_rate_limit_failures": consecutive,
+                        "threshold": threshold,
+                        "tenant_id": resolved_tenant,
+                        "entity_id": resolved_entity,
+                        "correlation_id": resolved_corr,
+                    },
+                )
         except Exception:
             pass
 
@@ -799,10 +918,25 @@ class GoogleMapsClient:
         # 2. Check Circuit Breaker / missing key
         if self.cb.is_open() or not self.api_key:
             reason = "circuit_breaker_open" if self.cb.is_open() else "missing_api_key"
+            self._record_metric_failure(
+                "circuit_breaker" if self.cb.is_open() else "missing_api_key",
+                operation="distance",
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             return _haversine_result(reason)
 
         # 3. Check Rate Limit
         if not self.rate_limiter.allow_request():
+            self._record_metric_failure(
+                "rate_limit",
+                operation="distance",
+                is_rate_limit=True,
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             return _haversine_result("rate_limited")
 
         # 4. Provider API Call with bounded timeout
@@ -814,7 +948,7 @@ class GoogleMapsClient:
                 "mode": "driving",
                 "key": self.api_key,
             }
-            self._record_metric_call()
+            self._record_metric_call(operation="distance")
             distance_timeout = min(2.0, float(self.timeout_seconds))
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
                 async with session.get(self.base_url, params=params, timeout=distance_timeout) as resp:
@@ -861,6 +995,15 @@ class GoogleMapsClient:
                                 "correlation_id": resolved_corr,
                             }
                         self.cb.record_failure()
+                        prov_status = str(data.get("status") or "UNKNOWN").upper()
+                        self._record_metric_failure(
+                            "quota_exceeded" if prov_status in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"} else "api_error",
+                            operation="distance",
+                            is_rate_limit=prov_status in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"},
+                            tenant_id=resolved_tenant,
+                            entity_id=resolved_entity,
+                            correlation_id=resolved_corr,
+                        )
                         logger.warning(
                             "Google Maps distance API error status=%s; using Haversine fallback",
                             data.get("status"),
@@ -872,6 +1015,14 @@ class GoogleMapsClient:
                         )
                         return _haversine_result(f"provider_status:{data.get('status')}")
                     self.cb.record_failure()
+                    self._record_metric_failure(
+                        "rate_limit_429" if resp.status == 429 else "http_error",
+                        operation="distance",
+                        is_rate_limit=(resp.status == 429),
+                        tenant_id=resolved_tenant,
+                        entity_id=resolved_entity,
+                        correlation_id=resolved_corr,
+                    )
                     logger.warning(
                         "Google Maps distance API HTTP status=%s; using Haversine fallback",
                         resp.status,
@@ -884,6 +1035,13 @@ class GoogleMapsClient:
                     return _haversine_result(f"http_status:{resp.status}")
         except Exception as e:
             self.cb.record_failure()
+            self._record_metric_failure(
+                "timeout" if isinstance(e, asyncio.TimeoutError) else "network_error",
+                operation="distance",
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             logger.warning(
                 "Google Maps distance request failed (%s); using Haversine fallback",
                 _sanitize_maps_error(e),
@@ -1305,10 +1463,25 @@ class GoogleMapsClient:
 
         # Check Circuit Breaker
         if self.cb.is_open() or not self.api_key:
+            self._record_metric_failure(
+                "circuit_breaker" if self.cb.is_open() else "missing_api_key",
+                operation="distance_matrix",
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                correlation_id=correlation_id,
+            )
             raise MapsAPIException("maps_unavailable", "Circuit breaker is open or API key is missing")
 
         # Check Rate Limit
         if not self.rate_limiter.allow_request():
+            self._record_metric_failure(
+                "rate_limit",
+                operation="distance_matrix",
+                is_rate_limit=True,
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                correlation_id=correlation_id,
+            )
             raise MapsAPIException("maps_quota", "Rate limit exceeded (rate limiter)")
 
         # Call Distance Matrix API with 3 retries and exponential backoff
@@ -1345,11 +1518,26 @@ class GoogleMapsClient:
                             break
                         elif resp.status == 429:
                             if attempt == last_attempt:
+                                self._record_metric_failure(
+                                    "rate_limit_429",
+                                    operation="distance_matrix",
+                                    is_rate_limit=True,
+                                    tenant_id=tenant_id,
+                                    entity_id=entity_id,
+                                    correlation_id=resolved_corr,
+                                )
                                 raise MapsAPIException("maps_quota", "Rate limit exceeded (429)")
                             await asyncio.sleep(delay)
                             delay *= 2.0
                         else:
                             if attempt == last_attempt:
+                                self._record_metric_failure(
+                                    "http_error",
+                                    operation="distance_matrix",
+                                    tenant_id=tenant_id,
+                                    entity_id=entity_id,
+                                    correlation_id=resolved_corr,
+                                )
                                 raise MapsAPIException("maps_error", f"HTTP error status: {resp.status}")
                             break
             except MapsAPIException:
@@ -1357,6 +1545,14 @@ class GoogleMapsClient:
             except Exception as e:
                 if attempt == last_attempt:
                     safe_err = _sanitize_maps_error(e)
+                    is_timeout = isinstance(e, asyncio.TimeoutError)
+                    self._record_metric_failure(
+                        "timeout" if is_timeout else "network_error",
+                        operation="distance_matrix",
+                        tenant_id=tenant_id,
+                        entity_id=entity_id,
+                        correlation_id=resolved_corr,
+                    )
                     logger.error(
                         "Google Maps API request failed after %s attempts: %s",
                         last_attempt + 1,
@@ -1367,7 +1563,7 @@ class GoogleMapsClient:
                             "correlation_id": resolved_corr,
                         },
                     )
-                    if isinstance(e, asyncio.TimeoutError):
+                    if is_timeout:
                         raise MapsAPIException("maps_timeout", f"Request timed out: {safe_err}")
                     raise MapsAPIException("maps_unavailable", f"Request failed: {safe_err}")
                 await asyncio.sleep(delay)
@@ -1375,11 +1571,26 @@ class GoogleMapsClient:
 
         if not response_data:
             self.cb.record_failure()
+            self._record_metric_failure(
+                "network_error",
+                operation="distance_matrix",
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                correlation_id=resolved_corr,
+            )
             raise MapsAPIException("maps_unavailable", "No response data received from Google Maps API")
 
         api_status = response_data.get("status", "UNKNOWN")
         if api_status != "OK":
             self.cb.record_failure()
+            self._record_metric_failure(
+                "quota_exceeded" if str(api_status).upper() in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"} else "api_error",
+                operation="distance_matrix",
+                is_rate_limit=str(api_status).upper() in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"},
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                correlation_id=resolved_corr,
+            )
             latency_ms = int((time.time() - start_time) * 1000)
             self._log_api_call(
                 f"{origin_lat},{origin_lng}",
@@ -1656,11 +1867,26 @@ class GoogleMapsClient:
             pass
 
         if self.cb.is_open() or not self.api_key:
+            self._record_metric_failure(
+                "circuit_breaker" if self.cb.is_open() else "missing_api_key",
+                operation="geocode",
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             raise MapsAPIException(
                 "maps_unavailable",
                 "Circuit breaker is open or Google Maps API key is missing",
             )
         if not self.rate_limiter.allow_request():
+            self._record_metric_failure(
+                "rate_limit",
+                operation="geocode",
+                is_rate_limit=True,
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             raise MapsAPIException("maps_quota", "Rate limit exceeded (rate limiter)")
 
         params: dict[str, str] = {
@@ -1677,7 +1903,7 @@ class GoogleMapsClient:
 
         for attempt in range(max(1, int(self.max_retries))):
             try:
-                self._record_metric_call()
+                self._record_metric_call(operation="geocode")
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
                     async with session.get(self.geocode_url, params=params) as resp:
                         if resp.status == 200:
@@ -1685,11 +1911,26 @@ class GoogleMapsClient:
                             break
                         elif resp.status == 429:
                             if attempt == last_attempt:
+                                self._record_metric_failure(
+                                    "rate_limit_429",
+                                    operation="geocode",
+                                    is_rate_limit=True,
+                                    tenant_id=resolved_tenant,
+                                    entity_id=resolved_entity,
+                                    correlation_id=resolved_corr,
+                                )
                                 raise MapsAPIException("maps_quota", "Rate limit exceeded (429)")
                             await asyncio.sleep(delay)
                             delay *= 2.0
                         else:
                             if attempt == last_attempt:
+                                self._record_metric_failure(
+                                    "http_error",
+                                    operation="geocode",
+                                    tenant_id=resolved_tenant,
+                                    entity_id=resolved_entity,
+                                    correlation_id=resolved_corr,
+                                )
                                 raise MapsAPIException("maps_error", f"HTTP error status: {resp.status}")
                             break
             except MapsAPIException:
@@ -1697,6 +1938,14 @@ class GoogleMapsClient:
             except Exception as exc:
                 if attempt == last_attempt:
                     safe_err = _sanitize_maps_error(exc)
+                    is_timeout = isinstance(exc, asyncio.TimeoutError)
+                    self._record_metric_failure(
+                        "timeout" if is_timeout else "network_error",
+                        operation="geocode",
+                        tenant_id=resolved_tenant,
+                        entity_id=resolved_entity,
+                        correlation_id=resolved_corr,
+                    )
                     logger.error(
                         "Google Maps Geocoding API request failed after %s attempts: %s",
                         last_attempt + 1,
@@ -1709,7 +1958,7 @@ class GoogleMapsClient:
                             "operation": "geocode",
                         },
                     )
-                    if isinstance(exc, asyncio.TimeoutError):
+                    if is_timeout:
                         raise MapsAPIException("maps_timeout", f"Request timed out: {safe_err}")
                     raise MapsAPIException("maps_unavailable", f"Request failed: {safe_err}")
                 await asyncio.sleep(delay)
@@ -1717,6 +1966,13 @@ class GoogleMapsClient:
 
         if not response_data or not isinstance(response_data, dict):
             self.cb.record_failure()
+            self._record_metric_failure(
+                "network_error",
+                operation="geocode",
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             raise MapsAPIException("maps_unavailable", "No response data received from Google Maps Geocoding API")
 
         latency_ms = int((time.time() - start_time) * 1000)
@@ -1760,6 +2016,14 @@ class GoogleMapsClient:
 
         if provider_status != "OK":
             self.cb.record_failure()
+            self._record_metric_failure(
+                "quota_exceeded" if provider_status in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"} else "api_error",
+                operation="geocode",
+                is_rate_limit=provider_status in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"},
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             logger.warning(
                 "Google Maps geocode failed with provider status=%s",
                 provider_status,
@@ -1963,11 +2227,26 @@ class GoogleMapsClient:
             pass
 
         if self.cb.is_open() or not self.api_key:
+            self._record_metric_failure(
+                "circuit_breaker" if self.cb.is_open() else "missing_api_key",
+                operation="reverse_geocode",
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             raise MapsAPIException(
                 "maps_unavailable",
                 "Circuit breaker is open or Google Maps API key is missing",
             )
         if not self.rate_limiter.allow_request():
+            self._record_metric_failure(
+                "rate_limit",
+                operation="reverse_geocode",
+                is_rate_limit=True,
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             raise MapsAPIException("maps_quota", "Rate limit exceeded (rate limiter)")
 
         params: dict[str, str] = {
@@ -1984,7 +2263,7 @@ class GoogleMapsClient:
 
         for attempt in range(max(1, int(self.max_retries))):
             try:
-                self._record_metric_call()
+                self._record_metric_call(operation="reverse_geocode")
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
                     async with session.get(self.geocode_url, params=params) as resp:
                         if resp.status == 200:
@@ -1992,11 +2271,26 @@ class GoogleMapsClient:
                             break
                         elif resp.status == 429:
                             if attempt == last_attempt:
+                                self._record_metric_failure(
+                                    "rate_limit_429",
+                                    operation="reverse_geocode",
+                                    is_rate_limit=True,
+                                    tenant_id=resolved_tenant,
+                                    entity_id=resolved_entity,
+                                    correlation_id=resolved_corr,
+                                )
                                 raise MapsAPIException("maps_quota", "Rate limit exceeded (429)")
                             await asyncio.sleep(delay)
                             delay *= 2.0
                         else:
                             if attempt == last_attempt:
+                                self._record_metric_failure(
+                                    "http_error",
+                                    operation="reverse_geocode",
+                                    tenant_id=resolved_tenant,
+                                    entity_id=resolved_entity,
+                                    correlation_id=resolved_corr,
+                                )
                                 raise MapsAPIException("maps_error", f"HTTP error status: {resp.status}")
                             break
             except MapsAPIException:
@@ -2004,6 +2298,14 @@ class GoogleMapsClient:
             except Exception as exc:
                 if attempt == last_attempt:
                     safe_err = _sanitize_maps_error(exc)
+                    is_timeout = isinstance(exc, asyncio.TimeoutError)
+                    self._record_metric_failure(
+                        "timeout" if is_timeout else "network_error",
+                        operation="reverse_geocode",
+                        tenant_id=resolved_tenant,
+                        entity_id=resolved_entity,
+                        correlation_id=resolved_corr,
+                    )
                     logger.error(
                         "Google Maps Reverse Geocoding API request failed after %s attempts: %s",
                         last_attempt + 1,
@@ -2016,7 +2318,7 @@ class GoogleMapsClient:
                             "operation": "reverse_geocode",
                         },
                     )
-                    if isinstance(exc, asyncio.TimeoutError):
+                    if is_timeout:
                         raise MapsAPIException("maps_timeout", f"Request timed out: {safe_err}")
                     raise MapsAPIException("maps_unavailable", f"Request failed: {safe_err}")
                 await asyncio.sleep(delay)
@@ -2024,6 +2326,13 @@ class GoogleMapsClient:
 
         if not response_data or not isinstance(response_data, dict):
             self.cb.record_failure()
+            self._record_metric_failure(
+                "network_error",
+                operation="reverse_geocode",
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             raise MapsAPIException("maps_unavailable", "No response data received from Google Maps Reverse Geocoding API")
 
         latency_ms = int((time.time() - start_time) * 1000)
@@ -2072,6 +2381,14 @@ class GoogleMapsClient:
 
         if provider_status != "OK":
             self.cb.record_failure()
+            self._record_metric_failure(
+                "quota_exceeded" if provider_status in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"} else "api_error",
+                operation="reverse_geocode",
+                is_rate_limit=provider_status in {"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"},
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
             logger.warning(
                 "Google Maps reverse geocode failed with provider status=%s",
                 provider_status,
@@ -3047,3 +3364,213 @@ def add_multi_job_route_planning(
 
 AddMultiJobRoutePlanning = add_multi_job_route_planning
 Add_multi_job_route_planning = add_multi_job_route_planning
+
+
+def get_maps_quota_monitoring_status() -> dict[str, Any]:
+    """Return canonical status contract for Add API quota monitoring."""
+    return {
+        "status": DEFAULT_MAPS_QUOTA_MONITORING_CONFIG["status"],
+        "metrics": list(DEFAULT_MAPS_QUOTA_MONITORING_CONFIG["metrics"]),
+    }
+
+
+def get_maps_quota_monitoring_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return runtime configuration and alert thresholds for Google Maps quota monitoring."""
+    source = os.environ if env is None else env
+    settings = resolve_google_maps_runtime_settings(env=source)
+    creds = validate_google_maps_credentials(
+        env=source,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    try:
+        alert_threshold = max(
+            2,
+            int(source.get("GOOGLE_MAPS_QUOTA_ALERT_THRESHOLD", DEFAULT_QUOTA_PRESSURE_ALERT_THRESHOLD)),
+        )
+    except (TypeError, ValueError):
+        alert_threshold = DEFAULT_QUOTA_PRESSURE_ALERT_THRESHOLD
+    return {
+        **get_maps_quota_monitoring_status(),
+        "provider": "Google Maps",
+        "alert_threshold": alert_threshold,
+        "rate_limit_per_minute": settings["rate_limit_per_minute"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "coordinate_labels_excluded": True,
+        "redis_keys": {
+            "api_calls": "metrics:maps_api_calls_total",
+            "cache_hits": "metrics:maps_api_cache_hits",
+            "latency": "metrics:maps_api_latency_seconds",
+            "latency_count": "metrics:maps_api_latency_count",
+            "rate_limit_failures": "metrics:maps_api_rate_limit_failures",
+            "failures_total": "metrics:maps_api_failures_total",
+            "quota_pressure_active": "metrics:maps_quota_pressure_active",
+            "quota_pressure_alerts_total": "metrics:maps_quota_pressure_alerts_total",
+        },
+        "credentials": creds,
+        "default_contract": get_maps_quota_monitoring_status(),
+    }
+
+
+def _safe_redis_int(redis_client: Any, key: str) -> int:
+    if redis_client is None:
+        return 0
+    try:
+        val = redis_client.get(key)
+        return int(float(val)) if val is not None else 0
+    except Exception:
+        return 0
+
+
+def _safe_redis_float(redis_client: Any, key: str) -> float:
+    if redis_client is None:
+        return 0.0
+    try:
+        val = redis_client.get(key)
+        return float(val) if val is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def get_maps_quota_monitoring_report(
+    redis_client: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Aggregate Google Maps API calls, cache hits, latency, and rate-limit failures
+    from Redis metrics without sensitive coordinate or credential labels.
+    """
+    cfg = get_maps_quota_monitoring_config(
+        env=env,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    resolved_corr = cfg["credentials"]["correlation_id"]
+    threshold = int(cfg["alert_threshold"])
+
+    api_calls = _safe_redis_int(redis_client, "metrics:maps_api_calls_total")
+    cache_hits = _safe_redis_int(redis_client, "metrics:maps_api_cache_hits")
+    latency_seconds = round(_safe_redis_float(redis_client, "metrics:maps_api_latency_seconds"), 6)
+    latency_count = _safe_redis_int(redis_client, "metrics:maps_api_latency_count")
+    latency_max = round(_safe_redis_float(redis_client, "metrics:maps_api_latency_max_seconds"), 6)
+    rate_limit_failures = _safe_redis_int(redis_client, "metrics:maps_api_rate_limit_failures")
+    consecutive_rl = _safe_redis_int(redis_client, "metrics:maps_api_rate_limit_consecutive")
+    failures_total = _safe_redis_int(redis_client, "metrics:maps_api_failures_total")
+    alerts_total = _safe_redis_int(redis_client, "metrics:maps_quota_pressure_alerts_total")
+    pressure_flag = _safe_redis_int(redis_client, "metrics:maps_quota_pressure_active") == 1
+
+    total_lookups = api_calls + cache_hits
+    cache_hit_ratio = round(cache_hits / total_lookups, 4) if total_lookups > 0 else 0.0
+    avg_latency_ms = round((latency_seconds / latency_count) * 1000.0, 2) if latency_count > 0 else 0.0
+
+    alert_active = pressure_flag or rate_limit_failures >= threshold or consecutive_rl >= threshold
+    if rate_limit_failures >= threshold or consecutive_rl >= threshold:
+        pressure_status = "CRITICAL"
+    elif rate_limit_failures > 0 or failures_total >= threshold:
+        pressure_status = "WARNING"
+    else:
+        pressure_status = "OK"
+
+    if alert_active and alerts_total == 0:
+        logger.warning(
+            "Google Maps quota pressure detected in report: rate_limit_failures=%s threshold=%s",
+            rate_limit_failures,
+            threshold,
+            extra={
+                "provider": "Google Maps",
+                "alert_type": "quota_pressure",
+                "quota_pressure_status": pressure_status,
+                "tenant_id": tenant_id,
+                "entity_id": entity_id,
+                "correlation_id": resolved_corr,
+            },
+        )
+
+    return {
+        **get_maps_quota_monitoring_status(),
+        "provider": "Google Maps",
+        "maps_api_calls_total": api_calls,
+        "maps_api_cache_hits": cache_hits,
+        "maps_api_latency_seconds": latency_seconds,
+        "maps_api_latency_count": latency_count,
+        "maps_api_latency_max_seconds": latency_max,
+        "avg_latency_ms": avg_latency_ms,
+        "cache_hit_ratio": cache_hit_ratio,
+        "maps_api_rate_limit_failures": rate_limit_failures,
+        "maps_api_failures_total": failures_total,
+        "quota_pressure_status": pressure_status,
+        "alert_active": alert_active,
+        "quota_pressure_alerts_total": alerts_total,
+        "alert_threshold": threshold,
+        "metrics_summary": {
+            "api_calls": api_calls,
+            "cache_hits": cache_hits,
+            "latency": {
+                "total_seconds": latency_seconds,
+                "avg_ms": avg_latency_ms,
+                "max_seconds": latency_max,
+                "samples": latency_count,
+            },
+            "rate_limit_failures": rate_limit_failures,
+        },
+        "labels": {
+            "provider": "google_maps",
+            "coordinate_labels_excluded": True,
+        },
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": resolved_corr,
+    }
+
+
+def add_api_quota_monitoring(
+    *,
+    redis_client: Any = None,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical synchronous entrypoint / contract for Add API quota monitoring.
+    Expected Output (JSON):
+    {
+        "status": "MONITORED",
+        "metrics": ["api_calls", "cache_hits", "latency", "rate_limit_failures"]
+    }
+    """
+    if not run_checks and redis_client is None:
+        return get_maps_quota_monitoring_status()
+
+    report = get_maps_quota_monitoring_report(
+        redis_client,
+        env=env,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+    )
+    cfg = get_maps_quota_monitoring_config(
+        env=env,
+        tenant_id=tenant_id,
+        correlation_id=report["correlation_id"],
+    )
+    return {
+        **report,
+        "config": cfg,
+    }
+
+
+AddAPIQuotaMonitoring = add_api_quota_monitoring
+Add_api_quota_monitoring = add_api_quota_monitoring
+add_maps_quota_monitoring = add_api_quota_monitoring

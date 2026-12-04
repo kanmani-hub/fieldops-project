@@ -8,6 +8,10 @@ from ..database import get_db
 from ..redis_client import get_redis_client
 from ..services.ola_map_client import OlaMapsClient, MapsAPIException
 from ..services.eta_service import ETAService
+from ..services.google_maps_client import (
+    DEFAULT_MAPS_QUOTA_MONITORING_CONFIG,
+    get_maps_quota_monitoring_report,
+)
 from ..routes.dispatch import verify_jwt_token
 from .. import models
 
@@ -155,26 +159,34 @@ async def get_batch_route(
 
 
 @router.get("/api/v1/dispatch/metrics/maps", response_model=dict)
-async def get_maps_metrics(redis_client = Depends(get_redis_client)):
+async def get_maps_metrics(
+    correlation_id: str | None = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: str | None = Header(None, alias="X-Tenant-ID"),
+    redis_client = Depends(get_redis_client),
+):
     """
-    Returns metrics tracking calls, cache hits, and latency for Google Maps API requests.
+    Returns metrics tracking calls, cache hits, latency, failures, and quota pressure
+    for Google Maps API requests without exposing coordinate/secret labels.
     """
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    resolved_tenant = x_tenant_id if isinstance(x_tenant_id, str) else None
     try:
-        calls = redis_client.get("metrics:maps_api_calls_total") or 0
-        hits = redis_client.get("metrics:maps_api_cache_hits") or 0
-        latency = redis_client.get("metrics:maps_api_latency_seconds") or 0.0
-
-        return {
-            "maps_api_calls_total": int(calls),
-            "maps_api_cache_hits": int(hits),
-            "maps_api_latency_seconds": float(latency)
-        }
+        return get_maps_quota_monitoring_report(
+            redis_client,
+            tenant_id=resolved_tenant,
+            correlation_id=resolved_corr,
+        )
     except Exception as e:
         logger.error(f"Failed to fetch maps metrics: {e}")
         return {
+            **DEFAULT_MAPS_QUOTA_MONITORING_CONFIG,
             "maps_api_calls_total": 0,
             "maps_api_cache_hits": 0,
-            "maps_api_latency_seconds": 0.0
+            "maps_api_latency_seconds": 0.0,
+            "maps_api_rate_limit_failures": 0,
+            "maps_api_failures_total": 0,
+            "quota_pressure_status": "OK",
+            "alert_active": False,
         }
 
 

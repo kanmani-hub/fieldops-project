@@ -1,9 +1,15 @@
 from typing import Optional
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 
-from app.auth.dependencies import require_permission
+from app.auth.dependencies import AuthenticatedUser, require_permission
 from app.auth.rbac import Permission
+from app.redis_client import get_redis_client
 from app.runtime.metrics import MetricsCollector
+from app.services.google_maps_client import (
+    get_maps_quota_monitoring_config,
+    get_maps_quota_monitoring_report,
+    get_maps_quota_monitoring_status,
+)
 from app.services.kafka.consumer import DEFAULT_CONSUMER_GROUPS
 from app.services.kafka.monitoring import kafka_monitoring
 from app.services.consumer_health_checks import ConsumerHealthChecks
@@ -367,4 +373,63 @@ async def get_kafka_failure_recovery_evidence(
     from app.services.kafka_failure_recovery import KafkaFailureRecoveryCoordinator
     coordinator = KafkaFailureRecoveryCoordinator()
     return coordinator.get_evidence(event_id=event_id)
+
+
+@router.get("/maps/status")
+def get_maps_quota_status_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+) -> dict:
+    """Return canonical status contract for Google Maps API quota monitoring."""
+    _ = current_user
+    return get_maps_quota_monitoring_status()
+
+
+@router.get("/maps/config")
+def get_maps_quota_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+) -> dict:
+    """Return tenant-scoped runtime configuration for Google Maps quota monitoring."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if (
+        resolved_tenant_hdr is not None
+        and not getattr(current_user, "is_super_admin", False)
+        and resolved_tenant_hdr.strip() != current_user.tenant_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_maps_quota_monitoring_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
+
+
+@router.get("/maps/quota")
+def get_maps_quota_metrics_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+    redis_client=Depends(get_redis_client),
+) -> dict:
+    """Return aggregated Google Maps API calls, cache hits, latency, and rate-limit failure metrics."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if (
+        resolved_tenant_hdr is not None
+        and not getattr(current_user, "is_super_admin", False)
+        and resolved_tenant_hdr.strip() != current_user.tenant_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_maps_quota_monitoring_report(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
 
