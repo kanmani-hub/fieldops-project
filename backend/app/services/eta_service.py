@@ -2,35 +2,58 @@ import json
 import uuid
 import asyncio
 from datetime import datetime, timezone, timedelta
-from typing import List
+from typing import Any, List, Optional
 from fastapi import HTTPException, status
 
 from .. import models
 from ..services.ola_map_client import OlaMapsClient, MapsAPIException
+from .google_maps_client import (
+    DEFAULT_TRAVEL_TIME_CONFIG,
+    GoogleMapsClient,
+    MapsAPIException as GoogleMapsAPIException,
+    CalculateTravelTime,
+    Calculate_travel_time,
+    calculate_travel_time,
+    get_travel_time_config,
+    get_travel_time_status,
+    validate_coordinates,
+)
 from .fallback_eta_service import FallbackETAService
 
 class ETAService:
-    def __init__(self, db, redis_client, maps_client: OlaMapsClient):
+    def __init__(self, db, redis_client, maps_client: OlaMapsClient | GoogleMapsClient | None = None):
         self.db = db
         self.redis = redis_client
-        self.maps = maps_client
+        self.maps = maps_client if maps_client is not None else GoogleMapsClient(redis_client)
 
-    async def calculate_eta(self, technician_id: str, job_id: int) -> dict:
+    async def calculate_eta(
+        self,
+        technician_id: str,
+        job_id: int,
+        *,
+        tenant_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict:
         """
         Calculates real-time ETA for a technician to a job site based on latest GPS position.
         Caches predictions in Redis for 30 seconds.
         """
+        resolved_corr = correlation_id or str(uuid.uuid4())
         cache_key = f"eta:{technician_id}:{job_id}"
 
-        # 1. Check Redis cache
+        # 1. Check Redis cache (only when tenant_id isn't conflicting or validate cached tenant_id)
         if self.redis:
             try:
                 cached = self.redis.get(cache_key)
                 if cached:
-                    return json.loads(cached)
+                    parsed = json.loads(cached)
+                    if tenant_id is None or parsed.get("tenant_id") in (None, tenant_id):
+                        return parsed
                 cached_fallback = self.redis.get(f"eta:fallback:{technician_id}:{job_id}")
                 if cached_fallback:
-                    return json.loads(cached_fallback)
+                    parsed_fb = json.loads(cached_fallback)
+                    if tenant_id is None or parsed_fb.get("tenant_id") in (None, tenant_id):
+                        return parsed_fb
             except Exception:
                 pass
 
@@ -40,6 +63,12 @@ class ETAService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Job site coordinates not found"
+            )
+
+        if tenant_id is not None and str(job.tenant_id) != str(tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tenant mismatch or access denied"
             )
 
         # 3. Fetch Technician and verify tenant isolation
@@ -119,8 +148,13 @@ class ETAService:
         except Exception as exc:
             reason = "maps_error"
             metric_reason = "error"
-            if isinstance(exc, MapsAPIException):
+            if isinstance(exc, (MapsAPIException, GoogleMapsAPIException)):
                 status_code = exc.status_code
+                if status_code == "INVALID_REQUEST":
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=exc.message,
+                    ) from exc
                 if status_code == "maps_timeout":
                     reason = "maps_timeout"
                     metric_reason = "timeout"
@@ -188,8 +222,11 @@ class ETAService:
 
         result = {
             "status": "calculated",
+            "duration_unit": "minutes",
             "technician_id": str(technician_id),
             "job_id": str(job_id),
+            "tenant_id": str(job.tenant_id),
+            "correlation_id": resolved_corr,
             "eta": eta.isoformat().replace("+00:00", "Z"),
             "duration_minutes": round(route["duration_in_traffic_seconds"] / 60.0, 1),
             "distance_km": round(route["distance_meters"] / 1000.0, 1),
@@ -442,6 +479,55 @@ class ETAService:
                     results[idx] = fallback_res
 
         return results
+
+    async def calculate_travel_time(
+        self,
+        *,
+        technician_id: str,
+        job_id: int,
+        tenant_id: Optional[str] = None,
+        allow_fallback: bool = True,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Calculate travel duration in minutes between technician GPS location and job site
+        using the configured route client with stable duration metadata and fallback.
+        """
+        resolved_corr = correlation_id or str(uuid.uuid4())
+        eta_res = await self.calculate_eta(
+            technician_id,
+            job_id,
+            tenant_id=tenant_id,
+            correlation_id=resolved_corr,
+        )
+        eta_status = str(eta_res.get("status") or "").lower()
+        if eta_status == "unknown":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=eta_res.get("message") or "Technician GPS location unavailable",
+            )
+        if eta_status == "estimated" and not allow_fallback:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Travel time provider unavailable: {eta_res.get('fallback_reason', 'maps_unavailable')}",
+            )
+        is_fallback = eta_status == "estimated" or bool(eta_res.get("fallback", False))
+        return {
+            "status": "CALCULATED",
+            "duration_unit": "minutes",
+            "duration_minutes": float(eta_res["duration_minutes"]),
+            "traffic_delay_minutes": float(eta_res.get("traffic_delay_minutes") or 0.0),
+            "distance_km": float(eta_res["distance_km"]),
+            "eta": eta_res.get("eta"),
+            "calculation_state": "estimated" if is_fallback else "calculated",
+            "cached": bool(eta_res.get("route_cached", False)),
+            "fallback_used": is_fallback,
+            "fallback_reason": eta_res.get("fallback_reason") if is_fallback else None,
+            "tenant_id": eta_res.get("tenant_id") or tenant_id,
+            "technician_id": str(technician_id),
+            "job_id": str(job_id),
+            "correlation_id": eta_res.get("correlation_id") or resolved_corr,
+        }
 
 # ---------------------------------------------------------------------------
 # GPS Processing Queue Management (Story: Create GPS processing queue)

@@ -2749,6 +2749,7 @@ async def update_technician_availability_location(
 from app.services.google_maps_client import (
     GoogleMapsClient,
     MapsAPIException,
+    calculate_travel_time,
     configure_google_maps_api,
     get_distance_calculation_config,
     get_distance_calculation_status,
@@ -2758,6 +2759,8 @@ from app.services.google_maps_client import (
     get_google_maps_status,
     get_reverse_geocoding_config,
     get_reverse_geocoding_status,
+    get_travel_time_config,
+    get_travel_time_status,
     persist_job_geocoded_coordinates,
 )
 from app.celery_app import (
@@ -3176,6 +3179,93 @@ async def post_gps_distance_route(
         return await client.calculate_distance_with_metadata(
             {"lat": payload.origin_lat, "lng": payload.origin_lng},
             {"lat": payload.dest_lat, "lng": payload.dest_lng},
+            tenant_id=current_user.tenant_id,
+            entity_id=payload.entity_id,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Travel Time Calculation Endpoints
+# ---------------------------------------------------------------------------
+
+
+class CalculateTravelTimeRequest(BaseModel):
+    origin_lat: float
+    origin_lng: float
+    dest_lat: float
+    dest_lng: float
+    allow_fallback: bool = True
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/travel-time/status",
+    summary="Get Travel Time Calculation Status",
+    description="Returns canonical status contract for Calculate travel time.",
+)
+def get_gps_travel_time_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Calculate travel time."""
+    _ = authorization
+    return get_travel_time_status()
+
+
+@router.get(
+    "/travel-time/config",
+    summary="Get Travel Time Calculation Configuration",
+    description="Returns runtime configuration and fallback rules for travel time calculation.",
+)
+def get_gps_travel_time_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return travel time calculation configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_travel_time_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/travel-time",
+    summary="Calculate Travel Time",
+    description="Calculates route travel duration in minutes with cache and safe fallback estimation.",
+)
+async def post_gps_travel_time_route(
+    payload: CalculateTravelTimeRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    redis_client=Depends(get_redis_client),
+):
+    """Calculate travel time between two validated coordinate pairs in minutes."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.entity_id,
+        correlation_id=correlation_id,
+    )
+    try:
+        return await client.calculate_travel_time(
+            {"lat": payload.origin_lat, "lng": payload.origin_lng},
+            {"lat": payload.dest_lat, "lng": payload.dest_lng},
+            allow_fallback=payload.allow_fallback,
             tenant_id=current_user.tenant_id,
             entity_id=payload.entity_id,
             correlation_id=correlation_id,

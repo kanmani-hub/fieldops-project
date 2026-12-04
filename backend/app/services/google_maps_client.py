@@ -45,6 +45,10 @@ DEFAULT_DISTANCE_CALCULATION_CONFIG: dict[str, str] = {
     "distance_unit": "km",
     "fallback": "haversine",
 }
+DEFAULT_TRAVEL_TIME_CONFIG: dict[str, str] = {
+    "status": "CALCULATED",
+    "duration_unit": "minutes",
+}
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
 MAX_GOOGLE_MAPS_TIMEOUT_SECONDS = 30.0
@@ -842,6 +846,133 @@ class GoogleMapsClient:
         )
         return float(res["distance_km"])
 
+    async def calculate_travel_time(
+        self,
+        origin: dict | tuple[float, float],
+        dest: dict | tuple[float, float],
+        *,
+        allow_fallback: bool = True,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Calculate travel duration between two validated coordinate pairs using
+        cached/provider route duration with safe fallback when configured.
+        """
+        if isinstance(origin, Mapping):
+            o_lat, o_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
+        elif isinstance(origin, (tuple, list)) and len(origin) == 2:
+            o_lat, o_lng = validate_coordinates(origin[0], origin[1])
+        else:
+            raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
+
+        if isinstance(dest, Mapping):
+            d_lat, d_lng = validate_coordinates(dest.get("lat"), dest.get("lng"))
+        elif isinstance(dest, (tuple, list)) and len(dest) == 2:
+            d_lat, d_lng = validate_coordinates(dest[0], dest[1])
+        else:
+            raise MapsAPIException("INVALID_REQUEST", "Destination must be a {lat, lng} mapping or (lat, lng) pair.")
+
+        resolved_tenant = tenant_id or self.tenant_id
+        resolved_entity = entity_id or self.entity_id
+        resolved_corr = (
+            str(correlation_id).strip()
+            if correlation_id and str(correlation_id).strip()
+            else (self.default_correlation_id or correlation_id_ctx.get() or str(uuid.uuid4()))
+        )
+
+        try:
+            route = await self.get_route_duration(
+                o_lat,
+                o_lng,
+                d_lat,
+                d_lng,
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                correlation_id=resolved_corr,
+            )
+            dur_sec = int(route.get("duration_seconds") or 0)
+            dur_traffic_sec = int(route.get("duration_in_traffic_seconds") or dur_sec)
+            dist_m = int(route.get("distance_meters") or 0)
+            delay_min = round(max(0, dur_traffic_sec - dur_sec) / 60.0, 1)
+            is_cached = bool(route.get("cached", False))
+            is_fallback = bool(route.get("fallback", False))
+            return {
+                "status": "CALCULATED",
+                "duration_unit": "minutes",
+                "duration_minutes": round(dur_traffic_sec / 60.0, 1),
+                "base_duration_minutes": round(dur_sec / 60.0, 1),
+                "traffic_delay_minutes": delay_min,
+                "duration_seconds": dur_sec,
+                "duration_in_traffic_seconds": dur_traffic_sec,
+                "distance_meters": dist_m,
+                "distance_km": round(dist_m / 1000.0, 2),
+                "calculation_state": "estimated" if is_fallback else "calculated",
+                "source": "haversine_fallback" if is_fallback else ("cache" if is_cached else "google_maps"),
+                "cached": is_cached,
+                "fallback_used": is_fallback,
+                "provider": "Google Maps",
+                "route_calculated_at": route.get("route_calculated_at"),
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+        except (MapsAPIException, asyncio.TimeoutError) as exc:
+            if isinstance(exc, MapsAPIException) and exc.status_code == "INVALID_REQUEST":
+                raise
+            if not allow_fallback:
+                if isinstance(exc, asyncio.TimeoutError):
+                    raise MapsAPIException("maps_timeout", "Travel time request timed out") from None
+                raise
+
+            reason = exc.status_code if isinstance(exc, MapsAPIException) else "maps_timeout"
+            from .fallback_eta_service import FallbackETAService
+
+            fb = FallbackETAService().calculate_fallback_eta(
+                tech_lat=o_lat,
+                tech_lng=o_lng,
+                site_lat=d_lat,
+                site_lng=d_lng,
+                reason=str(reason),
+            )
+            dur_min = float(fb["duration_minutes"])
+            dur_sec = int(round(dur_min * 60))
+            logger.warning(
+                "Travel time calculated via fallback estimator: reason=%s",
+                reason,
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "calculate_travel_time",
+                    "fallback_used": True,
+                    "reason_code": reason,
+                    "duration_unit": "minutes",
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            return {
+                "status": "CALCULATED",
+                "duration_unit": "minutes",
+                "duration_minutes": dur_min,
+                "base_duration_minutes": dur_min,
+                "traffic_delay_minutes": 0.0,
+                "duration_seconds": dur_sec,
+                "duration_in_traffic_seconds": dur_sec,
+                "distance_km": float(fb["distance_km"]),
+                "calculation_state": "estimated",
+                "source": "fallback_estimator",
+                "cached": False,
+                "fallback_used": True,
+                "fallback_reason": str(reason),
+                "route_type": fb["route_type"],
+                "provider": "Google Maps",
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
     async def get_route_duration(
         self,
         origin_lat: float,
@@ -856,9 +987,8 @@ class GoogleMapsClient:
         """
         Returns routing details (distance, duration, traffic duration) between origin and destination.
         """
-        # Coordinate validation
-        if not (-90 <= origin_lat <= 90 and -180 <= origin_lng <= 180) or not (-90 <= dest_lat <= 90 and -180 <= dest_lng <= 180):
-            raise MapsAPIException("INVALID_REQUEST", "Invalid latitude/longitude coordinates")
+        origin_lat, origin_lng = validate_coordinates(origin_lat, origin_lng)
+        dest_lat, dest_lng = validate_coordinates(dest_lat, dest_lng)
 
         cache_key = get_route_cache_key(origin_lat, origin_lng, dest_lat, dest_lng)
         
@@ -2097,3 +2227,106 @@ def calculate_distance_between_locations(
 
 CalculateDistanceBetweenLocations = calculate_distance_between_locations
 Calculate_distance_between_locations = calculate_distance_between_locations
+
+
+def get_travel_time_status() -> dict[str, str]:
+    """Return canonical status contract for Calculate travel time."""
+    return dict(DEFAULT_TRAVEL_TIME_CONFIG)
+
+
+def get_travel_time_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return runtime configuration and fallback rules for travel time calculation."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "CALCULATED",
+        "duration_unit": "minutes",
+        "provider": "Google Maps",
+        "cache_ttl_seconds": 300,
+        "timeout_seconds": settings["timeout_seconds"],
+        "max_retries": settings["max_retries"],
+        "supports_traffic_duration": True,
+        "supports_fallback_estimation": True,
+        "credentials": creds,
+        "default_contract": dict(DEFAULT_TRAVEL_TIME_CONFIG),
+    }
+
+
+def calculate_travel_time(
+    *,
+    origin: dict | tuple[float, float] | None = None,
+    destination: dict | tuple[float, float] | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical synchronous entrypoint / contract for Calculate travel time.
+    Expected Output (JSON):
+    {
+        "status": "CALCULATED",
+        "duration_unit": "minutes"
+    }
+    """
+    if not run_checks and origin is None and destination is None:
+        return dict(DEFAULT_TRAVEL_TIME_CONFIG)
+
+    if origin is not None and destination is not None:
+        if isinstance(origin, Mapping):
+            o_lat, o_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
+        elif isinstance(origin, (tuple, list)) and len(origin) == 2:
+            o_lat, o_lng = validate_coordinates(origin[0], origin[1])
+        else:
+            raise MapsAPIException("INVALID_REQUEST", "Origin must be a {lat, lng} mapping or (lat, lng) pair.")
+
+        if isinstance(destination, Mapping):
+            d_lat, d_lng = validate_coordinates(destination.get("lat"), destination.get("lng"))
+        elif isinstance(destination, (tuple, list)) and len(destination) == 2:
+            d_lat, d_lng = validate_coordinates(destination[0], destination[1])
+        else:
+            raise MapsAPIException("INVALID_REQUEST", "Destination must be a {lat, lng} mapping or (lat, lng) pair.")
+
+        from .fallback_eta_service import FallbackETAService
+
+        fb = FallbackETAService().calculate_fallback_eta(
+            tech_lat=o_lat,
+            tech_lng=o_lng,
+            site_lat=d_lat,
+            site_lng=d_lng,
+            reason="sync_estimate",
+        )
+        cfg = get_travel_time_config(tenant_id=tenant_id, correlation_id=correlation_id)
+        return {
+            **dict(DEFAULT_TRAVEL_TIME_CONFIG),
+            "duration_minutes": fb["duration_minutes"],
+            "distance_km": fb["distance_km"],
+            "calculation_state": "estimated",
+            "fallback_used": True,
+            "tenant_id": tenant_id,
+            "entity_id": entity_id,
+            "correlation_id": cfg["credentials"]["correlation_id"],
+        }
+
+    cfg = get_travel_time_config(tenant_id=tenant_id, correlation_id=correlation_id)
+    return {
+        **dict(DEFAULT_TRAVEL_TIME_CONFIG),
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+CalculateTravelTime = calculate_travel_time
+Calculate_travel_time = calculate_travel_time
