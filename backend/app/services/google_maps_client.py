@@ -40,6 +40,11 @@ DEFAULT_REVERSE_GEOCODING_CONFIG: dict[str, str] = {
     "operation": "reverse_geocode",
     "result": "address",
 }
+DEFAULT_DISTANCE_CALCULATION_CONFIG: dict[str, str] = {
+    "status": "CALCULATED",
+    "distance_unit": "km",
+    "fallback": "haversine",
+}
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
 MAX_GOOGLE_MAPS_TIMEOUT_SECONDS = 30.0
@@ -99,6 +104,19 @@ def get_reverse_geocode_cache_key(
     norm_lang = str(language or "").strip().lower()
     digest = hashlib.sha256(f"{latitude:.5f},{longitude:.5f}|{norm_lang}".encode("utf-8")).hexdigest()
     return f"maps:reverse_geocode:{digest}"
+
+
+def get_distance_cache_key(
+    origin_lat: float,
+    origin_lng: float,
+    dest_lat: float,
+    dest_lng: float,
+) -> str:
+    """Build a hashed Redis cache key for point-to-point distance queries."""
+    digest = hashlib.sha256(
+        f"{origin_lat:.6f},{origin_lng:.6f}:{dest_lat:.6f},{dest_lng:.6f}".encode("utf-8")
+    ).hexdigest()
+    return f"maps:distance:{digest}"
 
 
 def format_customer_address_presentation(
@@ -616,81 +634,213 @@ class GoogleMapsClient:
             "route_calculated_at": datetime.now(timezone.utc).isoformat()
         }
 
-    async def get_distance(self, origin: dict, dest: dict) -> float:
+    async def calculate_distance_with_metadata(
+        self,
+        origin: dict,
+        dest: dict,
+        *,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """
-        Returns distance in km between origin and dest.
-        Uses Redis cache, Rate Limiting, Circuit Breaker, and Haversine fallback.
+        Calculate distance in kilometers between two validated coordinate pairs,
+        preferring Redis cache and Google Maps Distance Matrix while falling back
+        to Haversine when provider access is unavailable.
         """
-        origin_lat, origin_lng = origin.get("lat"), origin.get("lng")
-        dest_lat, dest_lng = dest.get("lat"), dest.get("lng")
+        if not isinstance(origin, Mapping) or not isinstance(dest, Mapping):
+            raise MapsAPIException("INVALID_REQUEST", "Origin and destination must be coordinate mappings.")
 
-        # Basic coordinate validation
-        if not (-90 <= origin_lat <= 90 and -180 <= origin_lng <= 180):
-            return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
-        if not (-90 <= dest_lat <= 90 and -180 <= dest_lng <= 180):
-            return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
+        origin_lat, origin_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
+        dest_lat, dest_lng = validate_coordinates(dest.get("lat"), dest.get("lng"))
 
-        cache_key = f"proximity:{origin_lat},{origin_lng}:{dest_lat},{dest_lng}"
-        
+        resolved_tenant = tenant_id or self.tenant_id
+        resolved_entity = entity_id or self.entity_id
+        resolved_corr = (
+            str(correlation_id).strip()
+            if correlation_id and str(correlation_id).strip()
+            else (self.default_correlation_id or correlation_id_ctx.get() or str(uuid.uuid4()))
+        )
+
+        cache_key = get_distance_cache_key(origin_lat, origin_lng, dest_lat, dest_lng)
+        legacy_cache_key = f"proximity:{origin_lat},{origin_lng}:{dest_lat},{dest_lng}"
+
         # 1. Check Cache
-        try:
-            cached_result = self.redis.get(cache_key)
-            if cached_result:
-                return float(cached_result)
-        except Exception:
-            pass
+        for ck in (cache_key, legacy_cache_key):
+            try:
+                cached_result = self.redis.get(ck) if self.redis is not None else None
+                if cached_result is not None:
+                    self._record_metric_hit()
+                    dist_val = round(float(cached_result), 4)
+                    return {
+                        "status": "CALCULATED",
+                        "distance_unit": "km",
+                        "fallback": "haversine",
+                        "distance_km": dist_val,
+                        "source": "cache",
+                        "fallback_used": False,
+                        "cached": True,
+                        "provider": "Google Maps",
+                        "tenant_id": resolved_tenant,
+                        "entity_id": resolved_entity,
+                        "correlation_id": resolved_corr,
+                    }
+            except Exception:
+                pass
 
-        # 2. Check Circuit Breaker
+        def _haversine_result(reason: str) -> dict[str, Any]:
+            dist_val = round(float(haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)), 4)
+            logger.info(
+                "Calculated distance via Haversine fallback: reason=%s",
+                reason,
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "calculate_distance",
+                    "source": "haversine",
+                    "fallback_used": True,
+                    "reason_code": reason,
+                    "distance_unit": "km",
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            return {
+                "status": "CALCULATED",
+                "distance_unit": "km",
+                "fallback": "haversine",
+                "distance_km": dist_val,
+                "source": "haversine",
+                "fallback_used": True,
+                "fallback_reason": reason,
+                "cached": False,
+                "provider": "Google Maps",
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
+        # 2. Check Circuit Breaker / missing key
         if self.cb.is_open() or not self.api_key:
-            return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
+            reason = "circuit_breaker_open" if self.cb.is_open() else "missing_api_key"
+            return _haversine_result(reason)
 
         # 3. Check Rate Limit
         if not self.rate_limiter.allow_request():
-            return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
+            return _haversine_result("rate_limited")
 
-        # 4. API Call
+        # 4. Provider API Call with bounded timeout
+        start_time = time.time()
         try:
             params = {
                 "origins": f"{origin_lat},{origin_lng}",
                 "destinations": f"{dest_lat},{dest_lng}",
                 "mode": "driving",
-                "key": self.api_key
+                "key": self.api_key,
             }
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.get(self.base_url, params=params, timeout=2.0) as resp:
+            self._record_metric_call()
+            distance_timeout = min(2.0, float(self.timeout_seconds))
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
+                async with session.get(self.base_url, params=params, timeout=distance_timeout) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        
-                        # Parse Google Maps response
-                        if data.get("status") == "OK" and data["rows"][0]["elements"][0]["status"] == "OK":
-                            # distance in meters -> km
-                            distance_meters = data["rows"][0]["elements"][0]["distance"]["value"]
-                            distance_km = distance_meters / 1000.0
-                            
-                            # Cache the successful result (300 seconds TTL)
+                        rows = data.get("rows") or []
+                        elements = rows[0].get("elements") if rows and isinstance(rows[0], dict) else []
+                        if data.get("status") == "OK" and elements and elements[0].get("status") == "OK":
+                            distance_meters = float(elements[0]["distance"]["value"])
+                            distance_km = round(distance_meters / 1000.0, 4)
                             try:
-                                self.redis.setex(cache_key, 300, str(distance_km))
+                                if self.redis is not None:
+                                    self.redis.setex(cache_key, 300, str(distance_km))
                             except Exception:
                                 pass
                             self.cb.record_success()
-                            return distance_km
-                        else:
-                            # API returned an error payload
-                            self.cb.record_failure()
-                            logger.error(f"Google Maps API error response: {data.get('status')}")
-                            return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
-                    else:
-                        # HTTP error
+                            latency_ms = int((time.time() - start_time) * 1000)
+                            self._record_metric_latency(latency_ms / 1000.0)
+                            logger.info(
+                                "Google Maps distance calculation succeeded",
+                                extra={
+                                    "provider": "Google Maps",
+                                    "operation": "calculate_distance",
+                                    "source": "google_maps",
+                                    "fallback_used": False,
+                                    "latency_ms": latency_ms,
+                                    "distance_unit": "km",
+                                    "tenant_id": resolved_tenant,
+                                    "entity_id": resolved_entity,
+                                    "correlation_id": resolved_corr,
+                                },
+                            )
+                            return {
+                                "status": "CALCULATED",
+                                "distance_unit": "km",
+                                "fallback": "haversine",
+                                "distance_km": distance_km,
+                                "source": "google_maps",
+                                "fallback_used": False,
+                                "cached": False,
+                                "provider": "Google Maps",
+                                "tenant_id": resolved_tenant,
+                                "entity_id": resolved_entity,
+                                "correlation_id": resolved_corr,
+                            }
                         self.cb.record_failure()
-                        logger.error(f"Google Maps API HTTP Error: {resp.status}")
-                        return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
-
+                        logger.warning(
+                            "Google Maps distance API error status=%s; using Haversine fallback",
+                            data.get("status"),
+                            extra={
+                                "tenant_id": resolved_tenant,
+                                "entity_id": resolved_entity,
+                                "correlation_id": resolved_corr,
+                            },
+                        )
+                        return _haversine_result(f"provider_status:{data.get('status')}")
+                    self.cb.record_failure()
+                    logger.warning(
+                        "Google Maps distance API HTTP status=%s; using Haversine fallback",
+                        resp.status,
+                        extra={
+                            "tenant_id": resolved_tenant,
+                            "entity_id": resolved_entity,
+                            "correlation_id": resolved_corr,
+                        },
+                    )
+                    return _haversine_result(f"http_status:{resp.status}")
         except Exception as e:
-            # Network error or timeout
             self.cb.record_failure()
-            logger.error(f"Google Maps API request failed: {_sanitize_maps_error(e)}")
-            return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
+            logger.warning(
+                "Google Maps distance request failed (%s); using Haversine fallback",
+                _sanitize_maps_error(e),
+                extra={
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            return _haversine_result("provider_exception")
+
+    async def get_distance(
+        self,
+        origin: dict,
+        dest: dict,
+        *,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> float:
+        """
+        Returns distance in km between origin and dest.
+        Uses coordinate validation, Redis cache, Rate Limiting, Circuit Breaker,
+        and Haversine fallback.
+        """
+        res = await self.calculate_distance_with_metadata(
+            origin,
+            dest,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+        )
+        return float(res["distance_km"])
 
     async def get_route_duration(
         self,
@@ -1857,3 +2007,93 @@ def add_reverse_geocoding_support(
 
 AddReverseGeocodingSupport = add_reverse_geocoding_support
 Add_reverse_geocoding_support = add_reverse_geocoding_support
+
+
+def get_distance_calculation_status() -> dict[str, str]:
+    """Return canonical status contract for Calculate distance between locations."""
+    return dict(DEFAULT_DISTANCE_CALCULATION_CONFIG)
+
+
+def get_distance_calculation_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return runtime configuration and fallback rules for distance calculation."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "CALCULATED",
+        "distance_unit": "km",
+        "fallback": "haversine",
+        "provider": "Google Maps",
+        "cache_ttl_seconds": 300,
+        "rate_limit_per_minute": settings["rate_limit_per_minute"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "credentials": creds,
+        "default_contract": dict(DEFAULT_DISTANCE_CALCULATION_CONFIG),
+    }
+
+
+def calculate_distance_between_locations(
+    *,
+    origin: dict | None = None,
+    destination: dict | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical synchronous entrypoint / contract for Calculate distance between locations.
+    Expected Output (JSON):
+    {
+        "status": "CALCULATED",
+        "distance_unit": "km",
+        "fallback": "haversine"
+    }
+    """
+    if not run_checks and origin is None and destination is None:
+        return dict(DEFAULT_DISTANCE_CALCULATION_CONFIG)
+
+    if origin is not None and destination is not None:
+        if not isinstance(origin, Mapping) or not isinstance(destination, Mapping):
+            raise MapsAPIException("INVALID_REQUEST", "Origin and destination must be coordinate mappings.")
+        origin_lat, origin_lng = validate_coordinates(origin.get("lat"), origin.get("lng"))
+        dest_lat, dest_lng = validate_coordinates(destination.get("lat"), destination.get("lng"))
+        distance_km = round(float(haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)), 4)
+        cfg = get_distance_calculation_config(
+            tenant_id=tenant_id,
+            correlation_id=correlation_id,
+        )
+        return {
+            **dict(DEFAULT_DISTANCE_CALCULATION_CONFIG),
+            "distance_km": distance_km,
+            "source": "haversine",
+            "fallback_used": True,
+            "tenant_id": tenant_id,
+            "entity_id": entity_id,
+            "correlation_id": cfg["credentials"]["correlation_id"],
+        }
+
+    cfg = get_distance_calculation_config(
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        **dict(DEFAULT_DISTANCE_CALCULATION_CONFIG),
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+CalculateDistanceBetweenLocations = calculate_distance_between_locations
+Calculate_distance_between_locations = calculate_distance_between_locations

@@ -2750,6 +2750,8 @@ from app.services.google_maps_client import (
     GoogleMapsClient,
     MapsAPIException,
     configure_google_maps_api,
+    get_distance_calculation_config,
+    get_distance_calculation_status,
     get_geocoding_config,
     get_geocoding_status,
     get_google_maps_config,
@@ -3089,6 +3091,91 @@ async def post_gps_reverse_geocode_route(
             language=payload.language,
             include_street=payload.include_street,
             customer_facing=customer_facing,
+            tenant_id=current_user.tenant_id,
+            entity_id=payload.entity_id,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Distance Calculation Endpoints
+# ---------------------------------------------------------------------------
+
+
+class CalculateDistanceRequest(BaseModel):
+    origin_lat: float
+    origin_lng: float
+    dest_lat: float
+    dest_lng: float
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/distance/status",
+    summary="Get Distance Calculation Status",
+    description="Returns canonical status contract for Calculate distance between locations.",
+)
+def get_gps_distance_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Calculate distance between locations."""
+    _ = authorization
+    return get_distance_calculation_status()
+
+
+@router.get(
+    "/distance/config",
+    summary="Get Distance Calculation Configuration",
+    description="Returns runtime configuration, caching, and Haversine fallback rules safely.",
+)
+def get_gps_distance_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return distance calculation configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_distance_calculation_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/distance",
+    summary="Calculate Distance Between Locations",
+    description="Calculates distance in km using Google Maps Distance Matrix with Redis cache, rate limiting, and Haversine fallback.",
+)
+async def post_gps_distance_route(
+    payload: CalculateDistanceRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    redis_client=Depends(get_redis_client),
+):
+    """Calculate distance between two validated coordinate pairs in km."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.entity_id,
+        correlation_id=correlation_id,
+    )
+    try:
+        return await client.calculate_distance_with_metadata(
+            {"lat": payload.origin_lat, "lng": payload.origin_lng},
+            {"lat": payload.dest_lat, "lng": payload.dest_lng},
             tenant_id=current_user.tenant_id,
             entity_id=payload.entity_id,
             correlation_id=correlation_id,
