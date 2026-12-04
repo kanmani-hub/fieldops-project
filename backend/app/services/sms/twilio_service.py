@@ -10,6 +10,17 @@ from twilio.rest import Client
 import json
 from typing import Any
 
+from ..integration_retry import (
+    DEFAULT_INTEGRATION_RETRY_CONFIG,
+    AddRetryMechanism,
+    Add_retry_mechanism,
+    IntegrationRetryExecutor,
+    IntegrationRetryPolicy,
+    add_retry_mechanism,
+    get_integration_retry_config,
+    get_integration_retry_status,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -555,25 +566,30 @@ class TwilioSMSService:
         status_callback: str | None = None,
     ):
         bounded_retries = max(1, min(int(max_retries or 1), MAX_SMS_RETRIES))
-        for attempt in range(bounded_retries):
-            try:
-                request = {
-                    "body": body,
-                    "from_": from_number,
-                    "to": to_number,
-                }
-                if status_callback:
-                    request["status_callback"] = status_callback
-                return self.client.messages.create(**request)
+        policy = IntegrationRetryPolicy("sms", max_attempts=bounded_retries)
+        executor = IntegrationRetryExecutor(
+            policy,
+            redis_client=getattr(self, "redis", None),
+            sleep_fn=time.sleep,
+        )
 
-            except (TwilioRestException, TimeoutError, ConnectionError, OSError) as exc:
-                if not is_transient_twilio_error(exc):
-                    raise
+        def _invoke():
+            request = {
+                "body": body,
+                "from_": from_number,
+                "to": to_number,
+            }
+            if status_callback:
+                request["status_callback"] = status_callback
+            return self.client.messages.create(**request)
 
-                if attempt == bounded_retries - 1:
-                    raise
-
-                time.sleep(2 ** attempt)
+        return executor.execute_sync(
+            _invoke,
+            provider="twilio",
+            operation="send_sms",
+            retry_predicate=is_transient_twilio_error,
+            raise_raw_exception=True,
+        )
 
 
 def get_twilio_sms_verification_config() -> dict[str, Any]:

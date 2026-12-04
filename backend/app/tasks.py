@@ -6420,3 +6420,46 @@ def send_email_async(
         "error": result.error,
         "simulated": result.simulated,
     }
+
+
+# ---------------------------------------------------------------------------
+# Third-Party Integration Reliability: Add Retry Mechanism Celery Task
+# ---------------------------------------------------------------------------
+
+from app.services.integration_retry import (
+    DEFAULT_CLASS_MAX_ATTEMPTS,
+    DEFAULT_INTEGRATION_RETRY_CONFIG,
+    AddRetryMechanism,
+    Add_retry_mechanism,
+    IntegrationRetryExecutor,
+    IntegrationRetryPolicy,
+    add_retry_mechanism,
+    get_integration_retry_config,
+    get_integration_retry_status,
+)
+
+
+@celery_app.task(
+    name="app.tasks.add_retry_mechanism_task",
+)
+def add_retry_mechanism_task(
+    integration_class: str = "default",
+    max_attempts: Optional[int] = None,
+    tenant_id: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for standardized bounded integration retry mechanism."""
+    return add_retry_mechanism(
+        integration_class=integration_class,
+        max_attempts=max_attempts,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+AddRetryMechanismTask = add_retry_mechanism_task
+Add_retry_mechanism_task = add_retry_mechanism_task

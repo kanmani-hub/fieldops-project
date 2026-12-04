@@ -20,6 +20,16 @@ from sqlalchemy.orm import Session
 
 from ..logger import logger
 from ..models import NotificationDelivery, Technician
+from .integration_retry import (
+    DEFAULT_INTEGRATION_RETRY_CONFIG,
+    AddRetryMechanism,
+    Add_retry_mechanism,
+    IntegrationRetryExecutor,
+    IntegrationRetryPolicy,
+    add_retry_mechanism,
+    get_integration_retry_config,
+    get_integration_retry_status,
+)
 from .preferences import (
     DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
     TECHNICIAN_NOTIFICATION_CHANNELS,
@@ -518,40 +528,51 @@ async def send_job_assignment_notification(
 
         ticket: dict = {}
         last_error: Exception | None = None
-        for attempt in range(bounded_retries):
-            try:
-                response = await asyncio.to_thread(
-                    requests.post,
-                    EXPO_PUSH_URL,
-                    json=message,
-                    headers=headers,
-                    timeout=10,
-                )
-                response.raise_for_status()
-                response_data = response.json().get("data")
-                if isinstance(response_data, list):
-                    ticket = response_data[0] if response_data else {}
-                elif isinstance(response_data, dict):
-                    ticket = response_data
-                else:
-                    ticket = {}
-                last_error = None
-                break
-            except (requests.RequestException, ValueError) as exc:
-                last_error = exc
-                status_code = (
-                    exc.response.status_code
-                    if isinstance(exc, requests.HTTPError) and exc.response
-                    else None
-                )
-                should_retry = (
-                    status_code is None
-                    or status_code == 429
-                    or status_code >= 500
-                )
-                if not should_retry or attempt + 1 >= bounded_retries:
-                    break
-                await asyncio.sleep(2**attempt)
+        expo_executor = IntegrationRetryExecutor(
+            IntegrationRetryPolicy("push", max_attempts=bounded_retries),
+            redis_client=idem_redis_client,
+            sleep_fn=asyncio.sleep,
+        )
+
+        async def _send_expo_once() -> dict:
+            response = await asyncio.to_thread(
+                requests.post,
+                EXPO_PUSH_URL,
+                json=message,
+                headers=headers,
+                timeout=10,
+            )
+            response.raise_for_status()
+            response_data = response.json().get("data")
+            if isinstance(response_data, list):
+                return response_data[0] if response_data else {}
+            if isinstance(response_data, dict):
+                return response_data
+            return {}
+
+        def _is_transient_expo(exc: BaseException) -> bool:
+            if not isinstance(exc, (requests.RequestException, ValueError)):
+                return False
+            sc = (
+                exc.response.status_code
+                if isinstance(exc, requests.HTTPError) and exc.response is not None
+                else None
+            )
+            return sc is None or sc == 429 or sc >= 500
+
+        try:
+            ticket = await expo_executor.execute_async(
+                _send_expo_once,
+                provider="expo",
+                operation="send_push",
+                tenant_id=norm_tenant,
+                entity_id=str(job_id),
+                correlation_id=str(correlation_id) if correlation_id is not None else None,
+                retry_predicate=_is_transient_expo,
+                raise_raw_exception=True,
+            )
+        except Exception as exc:
+            last_error = exc
 
         if last_error is not None:
             failed_count += 1
