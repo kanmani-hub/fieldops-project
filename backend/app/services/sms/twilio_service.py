@@ -11,12 +11,20 @@ import json
 from typing import Any
 
 from ..integration_retry import (
+    DEFAULT_EXPONENTIAL_BACKOFF_CONFIG,
     DEFAULT_INTEGRATION_RETRY_CONFIG,
+    AddExponentialBackoff,
     AddRetryMechanism,
+    Add_exponential_backoff,
     Add_retry_mechanism,
+    ExponentialBackoffPolicy,
     IntegrationRetryExecutor,
     IntegrationRetryPolicy,
+    add_exponential_backoff,
     add_retry_mechanism,
+    compute_exponential_backoff_with_jitter,
+    get_exponential_backoff_config,
+    get_exponential_backoff_status,
     get_integration_retry_config,
     get_integration_retry_status,
 )
@@ -564,9 +572,16 @@ class TwilioSMSService:
         to_number: str,
         max_retries: int = 3,
         status_callback: str | None = None,
+        jitter: bool = False,
+        max_delay_seconds: float = 16.0,
     ):
         bounded_retries = max(1, min(int(max_retries or 1), MAX_SMS_RETRIES))
-        policy = IntegrationRetryPolicy("sms", max_attempts=bounded_retries)
+        policy = IntegrationRetryPolicy(
+            "sms",
+            max_attempts=bounded_retries,
+            max_delay_seconds=max_delay_seconds,
+            jitter=jitter,
+        )
         executor = IntegrationRetryExecutor(
             policy,
             redis_client=getattr(self, "redis", None),

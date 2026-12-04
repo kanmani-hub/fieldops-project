@@ -21,12 +21,20 @@ from sqlalchemy.orm import Session
 from ..logger import logger
 from ..models import NotificationDelivery, Technician
 from .integration_retry import (
+    DEFAULT_EXPONENTIAL_BACKOFF_CONFIG,
     DEFAULT_INTEGRATION_RETRY_CONFIG,
+    AddExponentialBackoff,
     AddRetryMechanism,
+    Add_exponential_backoff,
     Add_retry_mechanism,
+    ExponentialBackoffPolicy,
     IntegrationRetryExecutor,
     IntegrationRetryPolicy,
+    add_exponential_backoff,
     add_retry_mechanism,
+    compute_exponential_backoff_with_jitter,
+    get_exponential_backoff_config,
+    get_exponential_backoff_status,
     get_integration_retry_config,
     get_integration_retry_status,
 )
@@ -294,6 +302,7 @@ async def send_job_assignment_notification(
     notification_type: str = "job_assignment",
     priority: str = "HIGH",
     idempotency_key: str | None = None,
+    jitter: bool = False,
 ) -> dict:
     correlation_id = correlation_id or str(uuid.uuid4())
     norm_tenant = str(tenant_id or "").strip()
@@ -529,7 +538,7 @@ async def send_job_assignment_notification(
         ticket: dict = {}
         last_error: Exception | None = None
         expo_executor = IntegrationRetryExecutor(
-            IntegrationRetryPolicy("push", max_attempts=bounded_retries),
+            IntegrationRetryPolicy("push", max_attempts=bounded_retries, jitter=jitter),
             redis_client=idem_redis_client,
             sleep_fn=asyncio.sleep,
         )

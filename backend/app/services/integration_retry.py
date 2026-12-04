@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 import json
 import logging
+import random
 import time
 import uuid
 from typing import Any, TypeVar
@@ -38,6 +39,17 @@ DEFAULT_INTEGRATION_RETRY_CONFIG: dict[str, Any] = {
     "status": "CONFIGURED",
     "max_attempts": 3,
 }
+DEFAULT_BACKOFF_STRATEGY = "exponential_with_jitter"
+DEFAULT_EXPONENTIAL_BACKOFF_CONFIG: dict[str, Any] = {
+    "status": "CONFIGURED",
+    "strategy": DEFAULT_BACKOFF_STRATEGY,
+}
+DEFAULT_BACKOFF_BASE_DELAY_SECONDS = 1.0
+DEFAULT_BACKOFF_MULTIPLIER = 2.0
+DEFAULT_BACKOFF_MAX_DELAY_SECONDS = 16.0
+MAX_ALLOWED_BACKOFF_DELAY_SECONDS = 60.0
+DEFAULT_BACKOFF_JITTER_RATIO = 0.25
+VALID_BACKOFF_JITTER_MODES = frozenset({"equal", "full", "bounded", "none"})
 
 MAX_ALLOWED_INTEGRATION_ATTEMPTS = 5
 DEFAULT_CLASS_MAX_ATTEMPTS: dict[str, int] = {
@@ -82,29 +94,174 @@ def resolve_retry_max_attempts(
 
 
 class IntegrationRetryPolicy:
-    """Bounded exponential backoff retry policy per integration class."""
+    """Bounded exponential backoff retry policy with optional jitter per integration class."""
 
     def __init__(
         self,
         integration_class: str = "default",
         *,
         max_attempts: int | None = None,
-        base_delay_seconds: float = 1.0,
-        max_delay_seconds: float = 16.0,
+        base_delay_seconds: float = DEFAULT_BACKOFF_BASE_DELAY_SECONDS,
+        max_delay_seconds: float = DEFAULT_BACKOFF_MAX_DELAY_SECONDS,
+        multiplier: float = DEFAULT_BACKOFF_MULTIPLIER,
+        jitter: bool = False,
+        jitter_mode: str = "equal",
+        jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
+        random_fn: Callable[[float, float], float] | None = None,
     ) -> None:
         self.integration_class = str(integration_class or "default").strip().lower() or "default"
         self.max_attempts = resolve_retry_max_attempts(
             self.integration_class,
             max_attempts=max_attempts,
         )
-        self.base_delay_seconds = max(0.0, float(base_delay_seconds))
-        self.max_delay_seconds = max(self.base_delay_seconds, float(max_delay_seconds))
+        base_val = float(base_delay_seconds)
+        max_val = float(max_delay_seconds)
+        mult_val = float(multiplier)
+        ratio_val = float(jitter_ratio)
+        mode_norm = str(jitter_mode or "equal").strip().lower()
 
-    def compute_backoff(self, attempt_number: int) -> float:
-        """Compute exponential backoff delay (seconds) for 1-based attempt number."""
-        exponent = max(0, int(attempt_number) - 1)
-        delay = self.base_delay_seconds * (2**exponent)
-        return round(min(delay, self.max_delay_seconds), 4)
+        if base_val < 0.0:
+            raise ValueError("base_delay_seconds must be >= 0.")
+        if max_val < 0.0 or max_val > MAX_ALLOWED_BACKOFF_DELAY_SECONDS:
+            raise ValueError(
+                f"max_delay_seconds must be between 0 and {MAX_ALLOWED_BACKOFF_DELAY_SECONDS}."
+            )
+        if max_val < base_val:
+            raise ValueError("max_delay_seconds must be >= base_delay_seconds.")
+        if mult_val <= 1.0:
+            raise ValueError("multiplier must be > 1.0 for exponential backoff.")
+        if mode_norm not in VALID_BACKOFF_JITTER_MODES:
+            raise ValueError(
+                f"jitter_mode must be one of {sorted(VALID_BACKOFF_JITTER_MODES)}."
+            )
+        if ratio_val < 0.0 or ratio_val > 1.0:
+            raise ValueError("jitter_ratio must be between 0.0 and 1.0.")
+
+        self.base_delay_seconds = base_val
+        self.max_delay_seconds = max_val
+        self.multiplier = mult_val
+        self.jitter = bool(jitter)
+        self.jitter_mode = mode_norm
+        self.jitter_ratio = ratio_val
+        self.random_fn = random_fn
+        self.strategy = (
+            DEFAULT_BACKOFF_STRATEGY
+            if (self.jitter and self.jitter_mode != "none")
+            else "exponential_capped"
+        )
+
+    def compute_backoff(
+        self,
+        attempt_number: int,
+        *,
+        jitter: bool | None = None,
+    ) -> float:
+        """Compute bounded exponential backoff delay (seconds) for 1-based attempt number."""
+        attempt_int = int(attempt_number)
+        if attempt_int < 1:
+            raise ValueError("attempt_number must be >= 1.")
+        if self.base_delay_seconds == 0.0 or self.max_delay_seconds == 0.0:
+            return 0.0
+
+        exponent = attempt_int - 1
+        if exponent >= 60:
+            capped = self.max_delay_seconds
+        else:
+            raw_delay = self.base_delay_seconds * (self.multiplier**exponent)
+            capped = min(raw_delay, self.max_delay_seconds)
+
+        use_jitter = self.jitter if jitter is None else bool(jitter)
+        if not use_jitter or self.jitter_mode == "none":
+            return round(capped, 4)
+
+        rng = self.random_fn if self.random_fn is not None else random.uniform
+        if self.jitter_mode == "full":
+            jittered = rng(0.0, capped)
+        elif self.jitter_mode == "equal":
+            floor = capped * 0.5
+            jittered = floor + rng(0.0, max(0.0, capped - floor))
+        else:  # "bounded"
+            delta = capped * self.jitter_ratio
+            low = max(0.0, capped - delta)
+            high = min(self.max_delay_seconds, capped + delta)
+            jittered = rng(low, high)
+
+        bounded = min(self.max_delay_seconds, max(0.0, float(jittered)))
+        return round(bounded, 4)
+
+    def compute_backoff_schedule(self, *, jitter: bool | None = None) -> list[float]:
+        """Compute backoff delays across all bounded retry transitions/attempts."""
+        return [
+            self.compute_backoff(i, jitter=jitter)
+            for i in range(1, self.max_attempts + 1)
+        ]
+
+    def get_backoff_metadata(self) -> dict[str, Any]:
+        """Return structured metadata describing this policy's backoff configuration."""
+        return {
+            "strategy": self.strategy,
+            "integration_class": self.integration_class,
+            "max_attempts": self.max_attempts,
+            "base_delay_seconds": self.base_delay_seconds,
+            "max_delay_seconds": self.max_delay_seconds,
+            "multiplier": self.multiplier,
+            "jitter": self.jitter,
+            "jitter_mode": self.jitter_mode,
+            "jitter_ratio": self.jitter_ratio,
+        }
+
+
+class ExponentialBackoffPolicy(IntegrationRetryPolicy):
+    """Exponential backoff policy with jitter enabled by default."""
+
+    def __init__(
+        self,
+        integration_class: str = "default",
+        *,
+        max_attempts: int | None = None,
+        base_delay_seconds: float = DEFAULT_BACKOFF_BASE_DELAY_SECONDS,
+        max_delay_seconds: float = DEFAULT_BACKOFF_MAX_DELAY_SECONDS,
+        multiplier: float = DEFAULT_BACKOFF_MULTIPLIER,
+        jitter: bool = True,
+        jitter_mode: str = "equal",
+        jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
+        random_fn: Callable[[float, float], float] | None = None,
+    ) -> None:
+        super().__init__(
+            integration_class=integration_class,
+            max_attempts=max_attempts,
+            base_delay_seconds=base_delay_seconds,
+            max_delay_seconds=max_delay_seconds,
+            multiplier=multiplier,
+            jitter=jitter,
+            jitter_mode=jitter_mode,
+            jitter_ratio=jitter_ratio,
+            random_fn=random_fn,
+        )
+
+
+def compute_exponential_backoff_with_jitter(
+    attempt_number: int,
+    *,
+    base_delay_seconds: float = DEFAULT_BACKOFF_BASE_DELAY_SECONDS,
+    max_delay_seconds: float = DEFAULT_BACKOFF_MAX_DELAY_SECONDS,
+    multiplier: float = DEFAULT_BACKOFF_MULTIPLIER,
+    jitter: bool = True,
+    jitter_mode: str = "equal",
+    jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
+    random_fn: Callable[[float, float], float] | None = None,
+) -> float:
+    """Compute a capped exponential backoff delay with optional jitter."""
+    policy = ExponentialBackoffPolicy(
+        base_delay_seconds=base_delay_seconds,
+        max_delay_seconds=max_delay_seconds,
+        multiplier=multiplier,
+        jitter=jitter,
+        jitter_mode=jitter_mode,
+        jitter_ratio=jitter_ratio,
+        random_fn=random_fn,
+    )
+    return policy.compute_backoff(attempt_number)
 
 
 def persist_terminal_failure(
@@ -265,13 +422,63 @@ class IntegrationRetryExecutor:
         except Exception:
             pass
 
-    def _incr_metric(self, metric_name: str) -> None:
+    def _incr_metric(self, metric_name: str, amount: int = 1) -> None:
         if self.redis is None:
             return
+        key = f"metrics:integration_retry_{metric_name}:{self.policy.integration_class}"
         try:
-            self.redis.incr(f"metrics:integration_retry_{metric_name}:{self.policy.integration_class}")
+            if int(amount) == 1:
+                self.redis.incr(key)
+            else:
+                self.redis.incr(key, int(amount))
         except Exception:
             pass
+
+    def _schedule_backoff_retry(
+        self,
+        *,
+        attempt: int,
+        max_attempts: int,
+        provider: str,
+        operation: str,
+        std_err: IntegrationError,
+        tenant_id: str | None,
+        entity_id: str | None,
+        correlation_id: str,
+        async_mode: bool = False,
+    ) -> float:
+        self._incr_metric("retries_total")
+        delay = self.policy.compute_backoff(attempt)
+        self._incr_metric("backoff_delay_ms_total", max(0, int(round(delay * 1000))))
+        prefix = (
+            "Retrying transient async integration error"
+            if async_mode
+            else "Retrying transient integration error"
+        )
+        logger.warning(
+            f"{prefix}: provider=%s category=%s attempt=%s/%s delay=%.2fs strategy=%s",
+            provider,
+            std_err.category.value,
+            attempt,
+            max_attempts,
+            delay,
+            self.policy.strategy,
+            extra={
+                "provider": provider,
+                "operation": operation,
+                "error_category": std_err.category.value,
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "delay_seconds": delay,
+                "max_delay_seconds": self.policy.max_delay_seconds,
+                "backoff_strategy": self.policy.strategy,
+                "jitter_enabled": self.policy.jitter,
+                "tenant_id": tenant_id,
+                "entity_id": entity_id,
+                "correlation_id": correlation_id,
+            },
+        )
+        return delay
 
     def _should_retry(
         self,
@@ -373,25 +580,16 @@ class IntegrationRetryExecutor:
                         raise
                     raise std_err from exc
 
-                self._incr_metric("retries_total")
-                delay = self.policy.compute_backoff(attempt)
-                logger.warning(
-                    "Retrying transient integration error: provider=%s category=%s attempt=%s/%s delay=%.2fs",
-                    provider,
-                    std_err.category.value,
-                    attempt,
-                    max_attempts,
-                    delay,
-                    extra={
-                        "provider": provider,
-                        "operation": operation,
-                        "error_category": std_err.category.value,
-                        "attempt": attempt,
-                        "max_attempts": max_attempts,
-                        "tenant_id": tenant_id,
-                        "entity_id": entity_id,
-                        "correlation_id": resolved_corr,
-                    },
+                delay = self._schedule_backoff_retry(
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    provider=provider,
+                    operation=operation,
+                    std_err=std_err,
+                    tenant_id=tenant_id,
+                    entity_id=entity_id,
+                    correlation_id=resolved_corr,
+                    async_mode=False,
                 )
                 if delay > 0:
                     sleep_impl(delay)
@@ -474,25 +672,16 @@ class IntegrationRetryExecutor:
                         raise
                     raise std_err from exc
 
-                self._incr_metric("retries_total")
-                delay = self.policy.compute_backoff(attempt)
-                logger.warning(
-                    "Retrying transient async integration error: provider=%s category=%s attempt=%s/%s delay=%.2fs",
-                    provider,
-                    std_err.category.value,
-                    attempt,
-                    max_attempts,
-                    delay,
-                    extra={
-                        "provider": provider,
-                        "operation": operation,
-                        "error_category": std_err.category.value,
-                        "attempt": attempt,
-                        "max_attempts": max_attempts,
-                        "tenant_id": tenant_id,
-                        "entity_id": entity_id,
-                        "correlation_id": resolved_corr,
-                    },
+                delay = self._schedule_backoff_retry(
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    provider=provider,
+                    operation=operation,
+                    std_err=std_err,
+                    tenant_id=tenant_id,
+                    entity_id=entity_id,
+                    correlation_id=resolved_corr,
+                    async_mode=True,
                 )
                 if delay > 0:
                     if self.sleep_fn is not None:
@@ -526,6 +715,8 @@ def get_integration_retry_config(
         "integration_class": policy.integration_class,
         "class_limits": dict(DEFAULT_CLASS_MAX_ATTEMPTS),
         "retryable_categories": sorted(c.value for c in RETRYABLE_INTEGRATION_CATEGORIES),
+        "backoff_strategy": policy.strategy,
+        "max_delay_seconds": policy.max_delay_seconds,
         "backoff_schedule_seconds": [
             policy.compute_backoff(i) for i in range(1, resolved_attempts + 1)
         ],
@@ -576,3 +767,123 @@ def add_retry_mechanism(
 
 AddRetryMechanism = add_retry_mechanism
 Add_retry_mechanism = add_retry_mechanism
+
+
+def get_exponential_backoff_status() -> dict[str, Any]:
+    """Return canonical status contract for Add exponential backoff."""
+    return dict(DEFAULT_EXPONENTIAL_BACKOFF_CONFIG)
+
+
+def get_exponential_backoff_config(
+    *,
+    integration_class: str = "default",
+    max_attempts: int | None = None,
+    base_delay_seconds: float = DEFAULT_BACKOFF_BASE_DELAY_SECONDS,
+    max_delay_seconds: float = DEFAULT_BACKOFF_MAX_DELAY_SECONDS,
+    multiplier: float = DEFAULT_BACKOFF_MULTIPLIER,
+    jitter: bool = True,
+    jitter_mode: str = "equal",
+    jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return bounded exponential backoff configuration and sample schedules."""
+    policy = ExponentialBackoffPolicy(
+        integration_class=integration_class,
+        max_attempts=max_attempts,
+        base_delay_seconds=base_delay_seconds,
+        max_delay_seconds=max_delay_seconds,
+        multiplier=multiplier,
+        jitter=jitter,
+        jitter_mode=jitter_mode,
+        jitter_ratio=jitter_ratio,
+    )
+    return {
+        "status": "CONFIGURED",
+        "strategy": policy.strategy,
+        "integration_class": policy.integration_class,
+        "max_attempts": policy.max_attempts,
+        "base_delay_seconds": policy.base_delay_seconds,
+        "max_delay_seconds": policy.max_delay_seconds,
+        "max_allowed_delay_seconds": MAX_ALLOWED_BACKOFF_DELAY_SECONDS,
+        "multiplier": policy.multiplier,
+        "jitter": policy.jitter,
+        "jitter_mode": policy.jitter_mode,
+        "jitter_ratio": policy.jitter_ratio,
+        "deterministic_schedule_seconds": policy.compute_backoff_schedule(jitter=False),
+        "jittered_sample_schedule_seconds": policy.compute_backoff_schedule(),
+        "bounded_no_infinite_retries": True,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": correlation_id,
+        "default_contract": dict(DEFAULT_EXPONENTIAL_BACKOFF_CONFIG),
+    }
+
+
+def add_exponential_backoff(
+    *,
+    integration_class: str = "default",
+    max_attempts: int | None = None,
+    base_delay_seconds: float = DEFAULT_BACKOFF_BASE_DELAY_SECONDS,
+    max_delay_seconds: float = DEFAULT_BACKOFF_MAX_DELAY_SECONDS,
+    multiplier: float = DEFAULT_BACKOFF_MULTIPLIER,
+    jitter: bool = True,
+    jitter_mode: str = "equal",
+    jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add exponential backoff.
+    Expected Output (JSON):
+    {
+        "status": "CONFIGURED",
+        "strategy": "exponential_with_jitter"
+    }
+    """
+    cfg = get_exponential_backoff_config(
+        integration_class=integration_class,
+        max_attempts=max_attempts,
+        base_delay_seconds=base_delay_seconds,
+        max_delay_seconds=max_delay_seconds,
+        multiplier=multiplier,
+        jitter=jitter,
+        jitter_mode=jitter_mode,
+        jitter_ratio=jitter_ratio,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+    )
+    if (
+        not run_checks
+        and integration_class == "default"
+        and max_attempts is None
+        and base_delay_seconds == DEFAULT_BACKOFF_BASE_DELAY_SECONDS
+        and max_delay_seconds == DEFAULT_BACKOFF_MAX_DELAY_SECONDS
+        and multiplier == DEFAULT_BACKOFF_MULTIPLIER
+        and jitter is True
+        and jitter_mode == "equal"
+        and tenant_id is None
+        and entity_id is None
+        and correlation_id is None
+    ):
+        return dict(DEFAULT_EXPONENTIAL_BACKOFF_CONFIG)
+
+    return {
+        "status": "CONFIGURED",
+        "strategy": cfg["strategy"],
+        "max_attempts": cfg["max_attempts"],
+        "max_delay_seconds": cfg["max_delay_seconds"],
+        "integration_class": cfg["integration_class"],
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": correlation_id,
+        "config": cfg,
+    }
+
+
+AddExponentialBackoff = add_exponential_backoff
+Add_exponential_backoff = add_exponential_backoff

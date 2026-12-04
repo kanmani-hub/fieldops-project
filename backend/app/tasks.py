@@ -6427,13 +6427,23 @@ def send_email_async(
 # ---------------------------------------------------------------------------
 
 from app.services.integration_retry import (
+    DEFAULT_BACKOFF_STRATEGY,
     DEFAULT_CLASS_MAX_ATTEMPTS,
+    DEFAULT_EXPONENTIAL_BACKOFF_CONFIG,
     DEFAULT_INTEGRATION_RETRY_CONFIG,
+    MAX_ALLOWED_BACKOFF_DELAY_SECONDS,
+    AddExponentialBackoff,
     AddRetryMechanism,
+    Add_exponential_backoff,
     Add_retry_mechanism,
+    ExponentialBackoffPolicy,
     IntegrationRetryExecutor,
     IntegrationRetryPolicy,
+    add_exponential_backoff,
     add_retry_mechanism,
+    compute_exponential_backoff_with_jitter,
+    get_exponential_backoff_config,
+    get_exponential_backoff_status,
     get_integration_retry_config,
     get_integration_retry_status,
 )
@@ -6463,3 +6473,41 @@ def add_retry_mechanism_task(
 
 AddRetryMechanismTask = add_retry_mechanism_task
 Add_retry_mechanism_task = add_retry_mechanism_task
+
+
+@celery_app.task(
+    name="app.tasks.add_exponential_backoff_task",
+)
+def add_exponential_backoff_task(
+    integration_class: str = "default",
+    max_attempts: Optional[int] = None,
+    base_delay_seconds: float = 1.0,
+    max_delay_seconds: float = 16.0,
+    multiplier: float = 2.0,
+    jitter: bool = True,
+    jitter_mode: str = "equal",
+    jitter_ratio: float = 0.25,
+    tenant_id: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for bounded exponential backoff with jitter."""
+    return add_exponential_backoff(
+        integration_class=integration_class,
+        max_attempts=max_attempts,
+        base_delay_seconds=base_delay_seconds,
+        max_delay_seconds=max_delay_seconds,
+        multiplier=multiplier,
+        jitter=jitter,
+        jitter_mode=jitter_mode,
+        jitter_ratio=jitter_ratio,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+AddExponentialBackoffTask = add_exponential_backoff_task
+Add_exponential_backoff_task = add_exponential_backoff_task
