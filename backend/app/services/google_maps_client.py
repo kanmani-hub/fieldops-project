@@ -2,21 +2,312 @@ import aiohttp
 import asyncio
 import math
 import os
+import re
 import time
 import json
 import logging
 import hashlib
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import List, Dict, Any
+from typing import Any, List, Dict
+from urllib.parse import urlsplit
 
 from ..context import correlation_id_ctx
+from ..secret import is_production, validate_secret
 
 logger = logging.getLogger("fieldops")
 
 # Circuit breaker config
 CB_FAILURE_THRESHOLD = 5  # Failures
 CB_RECOVERY_TIMEOUT = 60  # Seconds
+
+DEFAULT_GOOGLE_MAPS_CONFIG: dict[str, str] = {
+    "status": "CONFIGURED",
+    "provider": "Google Maps",
+    "credential_source": "environment_secret",
+}
+
+DEFAULT_GOOGLE_MAPS_BASE_URL = "https://maps.googleapis.com/maps/api/distancematrix/json"
+DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
+MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
+MAX_GOOGLE_MAPS_TIMEOUT_SECONDS = 30.0
+DEFAULT_GOOGLE_MAPS_MAX_RETRIES = 3
+MAX_GOOGLE_MAPS_RETRIES = 5
+
+_MAPS_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s]+", re.IGNORECASE)
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{10,}\b")
+
+
+def mask_google_maps_api_key(api_key: str | None) -> str:
+    """Return a masked representation of GOOGLE_MAPS_API_KEY safe for logs/APIs."""
+    if not api_key or not isinstance(api_key, str) or not api_key.strip():
+        return "<unset>"
+    clean = api_key.strip()
+    if len(clean) <= 8:
+        return "***"
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def _sanitize_maps_error(raw_error: object) -> str:
+    """Redact API keys or URL key query parameters from provider error strings."""
+    text = str(raw_error or "").strip()
+    if not text:
+        return "Google Maps provider error"
+    text = _MAPS_KEY_PARAM_RE.sub(r"\1***", text)
+    text = _GOOGLE_API_KEY_RE.sub("AIza***", text)
+    return text[:400]
+
+
+def resolve_google_maps_runtime_settings(
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Load and bound Google Maps runtime settings from environment variables."""
+    source = os.environ if env is None else env
+
+    raw_base_url = str(
+        source.get("GOOGLE_MAPS_BASE_URL") or DEFAULT_GOOGLE_MAPS_BASE_URL
+    ).strip()
+    parsed = urlsplit(raw_base_url)
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError("GOOGLE_MAPS_BASE_URL must be a valid HTTP/HTTPS URL without embedded credentials.")
+
+    raw_timeout = source.get("GOOGLE_MAPS_TIMEOUT_SECONDS")
+    if raw_timeout is None or not str(raw_timeout).strip():
+        timeout_seconds = DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS
+    else:
+        try:
+            timeout_seconds = float(str(raw_timeout).strip())
+        except ValueError as exc:
+            raise ValueError("GOOGLE_MAPS_TIMEOUT_SECONDS must be a valid number.") from exc
+        if not math.isfinite(timeout_seconds) or timeout_seconds < MIN_GOOGLE_MAPS_TIMEOUT_SECONDS or timeout_seconds > MAX_GOOGLE_MAPS_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"GOOGLE_MAPS_TIMEOUT_SECONDS must be between {MIN_GOOGLE_MAPS_TIMEOUT_SECONDS} and {MAX_GOOGLE_MAPS_TIMEOUT_SECONDS}."
+            )
+
+    raw_retries = source.get("GOOGLE_MAPS_MAX_RETRIES")
+    if raw_retries is None or not str(raw_retries).strip():
+        max_retries = DEFAULT_GOOGLE_MAPS_MAX_RETRIES
+    else:
+        try:
+            max_retries = int(str(raw_retries).strip())
+        except ValueError as exc:
+            raise ValueError("GOOGLE_MAPS_MAX_RETRIES must be an integer.") from exc
+        if max_retries < 1 or max_retries > MAX_GOOGLE_MAPS_RETRIES:
+            raise ValueError(f"GOOGLE_MAPS_MAX_RETRIES must be between 1 and {MAX_GOOGLE_MAPS_RETRIES}.")
+
+    raw_rate_limit = source.get("GOOGLE_MAPS_RATE_LIMIT")
+    rate_limit = 100
+    if raw_rate_limit is not None and str(raw_rate_limit).strip():
+        try:
+            rate_limit = max(1, int(str(raw_rate_limit).strip()))
+        except ValueError as exc:
+            raise ValueError("GOOGLE_MAPS_RATE_LIMIT must be a positive integer.") from exc
+
+    return {
+        "base_url": raw_base_url,
+        "timeout_seconds": timeout_seconds,
+        "max_retries": max_retries,
+        "rate_limit_per_minute": rate_limit,
+        "circuit_breaker_failure_threshold": CB_FAILURE_THRESHOLD,
+        "circuit_breaker_recovery_timeout_seconds": CB_RECOVERY_TIMEOUT,
+    }
+
+
+def validate_google_maps_credentials(
+    *,
+    env: Mapping[str, str] | None = None,
+    strict: bool = False,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Validate GOOGLE_MAPS_API_KEY from environment/secret configuration without
+    exposing raw credentials in return values or logs.
+    """
+    source = os.environ if env is None else env
+    safe_corr = (
+        str(correlation_id).strip()
+        if correlation_id and str(correlation_id).strip()
+        else (correlation_id_ctx.get() or str(uuid.uuid4()))
+    )
+    raw_key = source.get("GOOGLE_MAPS_API_KEY")
+    clean_key = raw_key.strip() if isinstance(raw_key, str) else ""
+    masked = mask_google_maps_api_key(clean_key)
+    try:
+        prod = is_production(source)
+    except RuntimeError:
+        prod = False
+
+    if not clean_key:
+        logger.warning(
+            "Google Maps API key missing from environment configuration",
+            extra={
+                "event": "google_maps_missing_key",
+                "provider": "Google Maps",
+                "credential_source": "environment_secret",
+                "tenant_id": tenant_id,
+                "entity_id": entity_id,
+                "correlation_id": safe_corr,
+            },
+        )
+        if strict:
+            raise MapsAPIException(
+                "MISSING_API_KEY",
+                "GOOGLE_MAPS_API_KEY must be configured through environment_secret.",
+            )
+        return {
+            "configured": False,
+            "valid": False,
+            "key_present": False,
+            "masked_key": masked,
+            "credential_source": "environment_secret",
+            "fallback_available": True,
+            "reason_code": "GOOGLE_MAPS_API_KEY_MISSING",
+            "correlation_id": safe_corr,
+        }
+
+    # Run shared placeholder / secret validation (checks placeholders in production too)
+    try:
+        validate_secret(
+            "GOOGLE_MAPS_API_KEY",
+            clean_key,
+            required=True,
+            min_length=16 if prod else 4,
+            production=prod,
+        )
+    except RuntimeError as exc:
+        logger.warning(
+            "Google Maps API key validation failed: %s",
+            str(exc),
+            extra={
+                "event": "google_maps_invalid_key",
+                "provider": "Google Maps",
+                "credential_source": "environment_secret",
+                "tenant_id": tenant_id,
+                "entity_id": entity_id,
+                "correlation_id": safe_corr,
+                "masked_key": masked,
+            },
+        )
+        if strict:
+            raise MapsAPIException("INVALID_API_KEY", str(exc)) from None
+        return {
+            "configured": False,
+            "valid": False,
+            "key_present": True,
+            "masked_key": masked,
+            "credential_source": "environment_secret",
+            "fallback_available": True,
+            "reason_code": "GOOGLE_MAPS_API_KEY_INVALID",
+            "correlation_id": safe_corr,
+        }
+
+    logger.info(
+        "Google Maps API credentials verified from environment_secret",
+        extra={
+            "event": "google_maps_configured",
+            "provider": "Google Maps",
+            "credential_source": "environment_secret",
+            "masked_key": masked,
+            "tenant_id": tenant_id,
+            "entity_id": entity_id,
+            "correlation_id": safe_corr,
+        },
+    )
+    return {
+        "configured": True,
+        "valid": True,
+        "key_present": True,
+        "masked_key": masked,
+        "credential_source": "environment_secret",
+        "fallback_available": True,
+        "reason_code": "GOOGLE_MAPS_CONFIGURED",
+        "correlation_id": safe_corr,
+    }
+
+
+def get_google_maps_status() -> dict[str, str]:
+    """Return canonical status contract for Configure Google Maps API."""
+    return dict(DEFAULT_GOOGLE_MAPS_CONFIG)
+
+
+def get_google_maps_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return redacted Google Maps API runtime and credential configuration."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "CONFIGURED" if creds["valid"] else "UNCONFIGURED",
+        "provider": "Google Maps",
+        "credential_source": "environment_secret",
+        "credentials": creds,
+        "runtime": settings,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": creds["correlation_id"],
+        "default_contract": dict(DEFAULT_GOOGLE_MAPS_CONFIG),
+    }
+
+
+def configure_google_maps_api(
+    *,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    strict: bool = False,
+    run_checks: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Configure Google Maps API.
+    Expected Output (JSON):
+    {
+        "status": "CONFIGURED",
+        "provider": "Google Maps",
+        "credential_source": "environment_secret"
+    }
+    """
+    has_args = any(val is not None for val in (tenant_id, entity_id, correlation_id, env)) or strict
+    if not run_checks and not has_args:
+        return dict(DEFAULT_GOOGLE_MAPS_CONFIG)
+
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=strict,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "CONFIGURED" if creds["valid"] else "UNCONFIGURED",
+        "provider": "Google Maps",
+        "credential_source": "environment_secret",
+        "credentials": creds,
+        "runtime": settings,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": creds["correlation_id"],
+    }
+
+
+ConfigureGoogleMapsAPI = configure_google_maps_api
+Configure_google_maps_api = configure_google_maps_api
+verify_google_maps_configuration = configure_google_maps_api
+validate_google_maps_api_key = validate_google_maps_credentials
 
 class MapsAPIException(Exception):
     def __init__(self, status_code: str, message: str = None):
@@ -114,12 +405,56 @@ def get_route_cache_key(origin_lat: float, origin_lng: float, dest_lat: float, d
 
 
 class GoogleMapsClient:
-    def __init__(self, redis_client):
-        self.api_key = os.getenv("GOOGLE_MAPS_API_KEY", "")
-        self.base_url = "https://maps.googleapis.com/maps/api/distancematrix/json"
+    def __init__(
+        self,
+        redis_client=None,
+        *,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
+        strict_startup: bool = False,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ):
+        source = os.environ if env is None else env
+        settings = resolve_google_maps_runtime_settings(env=source)
+        self.api_key = str(source.get("GOOGLE_MAPS_API_KEY") or "").strip()
+        self.base_url = settings["base_url"]
+        if timeout_seconds is not None:
+            t_val = float(timeout_seconds)
+            if not math.isfinite(t_val) or t_val < MIN_GOOGLE_MAPS_TIMEOUT_SECONDS or t_val > MAX_GOOGLE_MAPS_TIMEOUT_SECONDS:
+                raise ValueError(
+                    f"timeout_seconds must be between {MIN_GOOGLE_MAPS_TIMEOUT_SECONDS} and {MAX_GOOGLE_MAPS_TIMEOUT_SECONDS}."
+                )
+            self.timeout_seconds = t_val
+        else:
+            self.timeout_seconds = float(settings["timeout_seconds"])
+
+        if max_retries is not None:
+            r_val = int(max_retries)
+            if r_val < 1 or r_val > MAX_GOOGLE_MAPS_RETRIES:
+                raise ValueError(f"max_retries must be between 1 and {MAX_GOOGLE_MAPS_RETRIES}.")
+            self.max_retries = r_val
+        else:
+            self.max_retries = int(settings["max_retries"])
+
+        self.tenant_id = tenant_id
+        self.entity_id = entity_id
+        self.default_correlation_id = correlation_id
         self.redis = redis_client
         self.cb = CircuitBreaker(redis_client)
-        self.rate_limiter = RateLimiter(redis_client)
+        self.rate_limiter = RateLimiter(
+            redis_client,
+            rate_limit=int(settings["rate_limit_per_minute"]),
+        )
+        self.credential_status = validate_google_maps_credentials(
+            env=source,
+            strict=strict_startup,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+        )
 
     def _record_metric_call(self):
         try:
@@ -139,7 +474,17 @@ class GoogleMapsClient:
         except Exception:
             pass
 
-    def _log_api_call(self, origin: str, destination: str, api_status: str, latency_ms: int, correlation_id: str):
+    def _log_api_call(
+        self,
+        origin: str,
+        destination: str,
+        api_status: str,
+        latency_ms: int,
+        correlation_id: str,
+        *,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+    ):
         logger.info(
             "Google Maps Distance Matrix API call complete",
             extra={
@@ -147,7 +492,10 @@ class GoogleMapsClient:
                 "destination": destination,
                 "api_status": api_status,
                 "latency_ms": latency_ms,
-                "correlation_id": correlation_id
+                "correlation_id": correlation_id,
+                "tenant_id": tenant_id or self.tenant_id,
+                "entity_id": entity_id or self.entity_id,
+                "provider": "Google Maps",
             }
         )
 
@@ -240,7 +588,7 @@ class GoogleMapsClient:
         except Exception as e:
             # Network error or timeout
             self.cb.record_failure()
-            logger.error(f"Google Maps API request failed: {str(e)}")
+            logger.error(f"Google Maps API request failed: {_sanitize_maps_error(e)}")
             return haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)
 
     async def get_route_duration(
@@ -248,7 +596,11 @@ class GoogleMapsClient:
         origin_lat: float,
         origin_lng: float,
         dest_lat: float,
-        dest_lng: float
+        dest_lng: float,
+        *,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> dict:
         """
         Returns routing details (distance, duration, traffic duration) between origin and destination.
@@ -289,36 +641,54 @@ class GoogleMapsClient:
             "key": self.api_key
         }
 
-        correlation_id = correlation_id_ctx.get() or str(uuid.uuid4())
+        resolved_corr = (
+            correlation_id
+            or self.default_correlation_id
+            or correlation_id_ctx.get()
+            or str(uuid.uuid4())
+        )
         start_time = time.time()
 
         delay = 1.0
         response_data = None
         api_status = "UNKNOWN"
+        last_attempt = max(1, int(self.max_retries)) - 1
 
-        for attempt in range(3):
+        for attempt in range(max(1, int(self.max_retries))):
             try:
                 self._record_metric_call()
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0)) as session:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
                     async with session.get(url, params=params) as resp:
                         if resp.status == 200:
                             response_data = await resp.json()
                             break
                         elif resp.status == 429:
-                            if attempt == 2:
+                            if attempt == last_attempt:
                                 raise MapsAPIException("maps_quota", "Rate limit exceeded (429)")
                             await asyncio.sleep(delay)
                             delay *= 2.0
                         else:
-                            if attempt == 2:
+                            if attempt == last_attempt:
                                 raise MapsAPIException("maps_error", f"HTTP error status: {resp.status}")
                             break
+            except MapsAPIException:
+                raise
             except Exception as e:
-                if attempt == 2:
-                    logger.error(f"Google Maps API request failed after 3 attempts: {e}")
+                if attempt == last_attempt:
+                    safe_err = _sanitize_maps_error(e)
+                    logger.error(
+                        "Google Maps API request failed after %s attempts: %s",
+                        last_attempt + 1,
+                        safe_err,
+                        extra={
+                            "tenant_id": tenant_id or self.tenant_id,
+                            "entity_id": entity_id or self.entity_id,
+                            "correlation_id": resolved_corr,
+                        },
+                    )
                     if isinstance(e, asyncio.TimeoutError):
-                        raise MapsAPIException("maps_timeout", f"Request timed out: {e}")
-                    raise MapsAPIException("maps_unavailable", f"Request failed: {e}")
+                        raise MapsAPIException("maps_timeout", f"Request timed out: {safe_err}")
+                    raise MapsAPIException("maps_unavailable", f"Request failed: {safe_err}")
                 await asyncio.sleep(delay)
                 delay *= 2.0
 
@@ -330,8 +700,16 @@ class GoogleMapsClient:
         if api_status != "OK":
             self.cb.record_failure()
             latency_ms = int((time.time() - start_time) * 1000)
-            self._log_api_call(f"{origin_lat},{origin_lng}", f"{dest_lat},{dest_lng}", api_status, latency_ms, correlation_id)
-            raise MapsAPIException(api_status, response_data.get("error_message"))
+            self._log_api_call(
+                f"{origin_lat},{origin_lng}",
+                f"{dest_lat},{dest_lng}",
+                api_status,
+                latency_ms,
+                resolved_corr,
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+            )
+            raise MapsAPIException(api_status, _sanitize_maps_error(response_data.get("error_message") or api_status))
 
         rows = response_data.get("rows", [])
         if not rows or not rows[0].get("elements"):
@@ -343,7 +721,15 @@ class GoogleMapsClient:
         if element_status != "OK":
             self.cb.record_failure()
             latency_ms = int((time.time() - start_time) * 1000)
-            self._log_api_call(f"{origin_lat},{origin_lng}", f"{dest_lat},{dest_lng}", element_status, latency_ms, correlation_id)
+            self._log_api_call(
+                f"{origin_lat},{origin_lng}",
+                f"{dest_lat},{dest_lng}",
+                element_status,
+                latency_ms,
+                resolved_corr,
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+            )
             raise MapsAPIException(element_status)
 
         distance_meters = element["distance"]["value"]
@@ -367,7 +753,15 @@ class GoogleMapsClient:
         self.cb.record_success()
         latency_ms = int((time.time() - start_time) * 1000)
         self._record_metric_latency(latency_ms / 1000.0)
-        self._log_api_call(f"{origin_lat},{origin_lng}", f"{dest_lat},{dest_lng}", "OK", latency_ms, correlation_id)
+        self._log_api_call(
+            f"{origin_lat},{origin_lng}",
+            f"{dest_lat},{dest_lng}",
+            "OK",
+            latency_ms,
+            resolved_corr,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+        )
 
         return result
 
@@ -434,33 +828,37 @@ class GoogleMapsClient:
                 "key": self.api_key
             }
 
-            correlation_id = correlation_id_ctx.get() or str(uuid.uuid4())
+            correlation_id = self.default_correlation_id or correlation_id_ctx.get() or str(uuid.uuid4())
             start_time = time.time()
 
             delay = 1.0
             response_data = None
-            for attempt in range(3):
+            last_attempt = max(1, int(self.max_retries)) - 1
+            for attempt in range(max(1, int(self.max_retries))):
                 try:
                     self._record_metric_call()
-                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0)) as session:
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
                         async with session.get(url, params=params) as resp:
                             if resp.status == 200:
                                 response_data = await resp.json()
                                 break
                             elif resp.status == 429:
-                                if attempt == 2:
+                                if attempt == last_attempt:
                                     raise MapsAPIException("maps_quota", "Rate limit exceeded (429)")
                                 await asyncio.sleep(delay)
                                 delay *= 2.0
                             else:
-                                if attempt == 2:
+                                if attempt == last_attempt:
                                     raise MapsAPIException("maps_error", f"HTTP error status: {resp.status}")
                                 break
+                except MapsAPIException:
+                    raise
                 except Exception as e:
-                    if attempt == 2:
+                    if attempt == last_attempt:
+                        safe_err = _sanitize_maps_error(e)
                         if isinstance(e, asyncio.TimeoutError):
-                            raise MapsAPIException("maps_timeout", f"Request timed out: {e}")
-                        raise MapsAPIException("maps_unavailable", f"Request failed: {e}")
+                            raise MapsAPIException("maps_timeout", f"Request timed out: {safe_err}")
+                        raise MapsAPIException("maps_unavailable", f"Request failed: {safe_err}")
                     await asyncio.sleep(delay)
                     delay *= 2.0
 

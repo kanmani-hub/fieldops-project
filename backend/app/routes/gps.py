@@ -2746,6 +2746,12 @@ async def update_technician_availability_location(
 # GPS Processing Queue Management (Story: Create GPS processing queue)
 # ---------------------------------------------------------------------------
 
+from app.services.google_maps_client import (
+    MapsAPIException,
+    configure_google_maps_api,
+    get_google_maps_config,
+    get_google_maps_status,
+)
 from app.celery_app import (
     GPS_QUEUE,
     GPS_ROUTING_KEY,
@@ -2764,4 +2770,93 @@ from app.celery_app import (
 def get_gps_queue_status_route() -> dict[str, str]:
     """Return the configuration of the dedicated GPS processing queue."""
     return get_gps_processing_queue_config()
+
+
+# ---------------------------------------------------------------------------
+# Google Maps API Configuration Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/maps/status",
+    summary="Get Google Maps API Status",
+    description="Returns canonical status contract for Configure Google Maps API.",
+)
+def get_google_maps_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Configure Google Maps API."""
+    _ = authorization
+    return get_google_maps_status()
+
+
+@router.get(
+    "/maps/config",
+    summary="Get Google Maps API Configuration",
+    description="Returns redacted Google Maps API runtime settings and masked credential state.",
+)
+def get_google_maps_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return redacted Google Maps configuration bound to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    try:
+        return get_google_maps_config(
+            tenant_id=current_user.tenant_id,
+            correlation_id=correlation_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/maps/configure",
+    summary="Configure & Verify Google Maps API",
+    description="Validates environment-supplied GOOGLE_MAPS_API_KEY and bounded runtime settings safely.",
+)
+def configure_google_maps_route(
+    payload: Optional[dict] = None,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Validate Google Maps runtime configuration and credentials without exposing secrets."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    body = payload or {}
+    if body.get("tenant_id") is not None and str(body.get("tenant_id")).strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    try:
+        return configure_google_maps_api(
+            tenant_id=current_user.tenant_id,
+            entity_id=body.get("entity_id"),
+            correlation_id=correlation_id or body.get("correlation_id"),
+            strict=bool(body.get("strict", False)),
+            run_checks=True,
+        )
+    except MapsAPIException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"status_code": exc.status_code, "message": exc.message},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
 
