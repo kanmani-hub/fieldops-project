@@ -2747,10 +2747,14 @@ async def update_technician_availability_location(
 # ---------------------------------------------------------------------------
 
 from app.services.google_maps_client import (
+    GoogleMapsClient,
     MapsAPIException,
     configure_google_maps_api,
+    get_geocoding_config,
+    get_geocoding_status,
     get_google_maps_config,
     get_google_maps_status,
+    persist_job_geocoded_coordinates,
 )
 from app.celery_app import (
     GPS_QUEUE,
@@ -2813,7 +2817,7 @@ def get_google_maps_config_route(
         )
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 
@@ -2856,7 +2860,140 @@ def configure_google_maps_route(
         ) from exc
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Geocoding Endpoints
+# ---------------------------------------------------------------------------
+
+
+class GeocodeAddressRequest(BaseModel):
+    address: str
+    region: Optional[str] = None
+    allow_ambiguous: bool = False
+    job_id: Optional[int] = None
+    persist: bool = False
+
+
+def _map_geocode_exception(exc: MapsAPIException) -> HTTPException:
+    code = str(exc.status_code or "").upper()
+    if code == "INVALID_REQUEST":
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+        )
+    if code in {"MAPS_QUOTA", "OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"}:
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+        )
+    if code == "MAPS_TIMEOUT":
+        return HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+        )
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+    )
+
+
+@router.get(
+    "/geocode/status",
+    summary="Get Geocoding Support Status",
+    description="Returns canonical status contract for Add geocoding support.",
+)
+def get_gps_geocode_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Add geocoding support."""
+    _ = authorization
+    return get_geocoding_status()
+
+
+@router.get(
+    "/geocode/config",
+    summary="Get Geocoding Runtime Configuration",
+    description="Returns geocoding runtime settings and credential state safely.",
+)
+def get_gps_geocode_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return geocoding configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_geocoding_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/geocode",
+    summary="Geocode Street Address",
+    description="Converts a validated street address to latitude/longitude via Google Maps.",
+)
+async def post_gps_geocode_route(
+    payload: GeocodeAddressRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Geocode an address with bounded timeout and optional authoritative Job persistence."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=str(payload.job_id) if payload.job_id is not None else None,
+        correlation_id=correlation_id,
+    )
+    try:
+        result = await client.geocode_address(
+            payload.address,
+            region=payload.region,
+            allow_ambiguous=payload.allow_ambiguous,
+            tenant_id=current_user.tenant_id,
+            entity_id=str(payload.job_id) if payload.job_id is not None else None,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+    persisted_info = None
+    if payload.persist and payload.job_id is not None and result.get("resolution_status") == "RESOLVED":
+        try:
+            persisted_info = persist_job_geocoded_coordinates(
+                db,
+                job_id=payload.job_id,
+                tenant_id=current_user.tenant_id,
+                geocode_result=result,
+                actor_id=str(current_user.user_id),
+                correlation_id=result.get("correlation_id"),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+
+    return {
+        **result,
+        "persisted": bool(persisted_info and persisted_info.get("persisted")),
+        "job_location": persisted_info,
+    }
 

@@ -29,6 +29,12 @@ DEFAULT_GOOGLE_MAPS_CONFIG: dict[str, str] = {
 }
 
 DEFAULT_GOOGLE_MAPS_BASE_URL = "https://maps.googleapis.com/maps/api/distancematrix/json"
+DEFAULT_GOOGLE_MAPS_GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
+DEFAULT_GEOCODING_CONFIG: dict[str, str] = {
+    "status": "SUPPORTED",
+    "operation": "geocode",
+    "result": "latitude_longitude",
+}
 DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS = 5.0
 MIN_GOOGLE_MAPS_TIMEOUT_SECONDS = 0.5
 MAX_GOOGLE_MAPS_TIMEOUT_SECONDS = 30.0
@@ -37,6 +43,29 @@ MAX_GOOGLE_MAPS_RETRIES = 5
 
 _MAPS_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s]+", re.IGNORECASE)
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{10,}\b")
+
+
+def validate_geocode_address(address: str | None) -> str:
+    """Validate and normalize an input address before calling geocoding APIs."""
+    if not isinstance(address, str):
+        raise MapsAPIException("INVALID_REQUEST", "Address must be a non-empty string.")
+    clean = " ".join(address.strip().split())
+    if len(clean) < 3 or len(clean) > 500:
+        raise MapsAPIException("INVALID_REQUEST", "Address must be between 3 and 500 characters.")
+    if any(ord(ch) < 32 for ch in address):
+        raise MapsAPIException("INVALID_REQUEST", "Address contains invalid control characters.")
+    if not any(ch.isalnum() for ch in clean):
+        raise MapsAPIException("INVALID_REQUEST", "Address must contain alphanumeric characters.")
+    if _GOOGLE_API_KEY_RE.search(clean):
+        raise MapsAPIException("INVALID_REQUEST", "Address contains forbidden credential material.")
+    return clean
+
+
+def get_geocode_cache_key(address: str, *, region: str | None = None) -> str:
+    """Build a hashed Redis cache key so raw address PII is not stored in key names."""
+    norm_region = str(region or "").strip().lower()
+    digest = hashlib.sha256(f"{address.casefold()}|{norm_region}".encode("utf-8")).hexdigest()
+    return f"maps:geocode:{digest}"
 
 
 def mask_google_maps_api_key(api_key: str | None) -> str:
@@ -72,6 +101,13 @@ def resolve_google_maps_runtime_settings(
     if parsed.scheme not in {"https", "http"} or not parsed.netloc or parsed.username or parsed.password:
         raise ValueError("GOOGLE_MAPS_BASE_URL must be a valid HTTP/HTTPS URL without embedded credentials.")
 
+    raw_geocode_url = str(
+        source.get("GOOGLE_MAPS_GEOCODE_URL") or DEFAULT_GOOGLE_MAPS_GEOCODE_URL
+    ).strip()
+    parsed_geo = urlsplit(raw_geocode_url)
+    if parsed_geo.scheme not in {"https", "http"} or not parsed_geo.netloc or parsed_geo.username or parsed_geo.password:
+        raise ValueError("GOOGLE_MAPS_GEOCODE_URL must be a valid HTTP/HTTPS URL without embedded credentials.")
+
     raw_timeout = source.get("GOOGLE_MAPS_TIMEOUT_SECONDS")
     if raw_timeout is None or not str(raw_timeout).strip():
         timeout_seconds = DEFAULT_GOOGLE_MAPS_TIMEOUT_SECONDS
@@ -106,6 +142,7 @@ def resolve_google_maps_runtime_settings(
 
     return {
         "base_url": raw_base_url,
+        "geocode_url": raw_geocode_url,
         "timeout_seconds": timeout_seconds,
         "max_retries": max_retries,
         "rate_limit_per_minute": rate_limit,
@@ -421,6 +458,7 @@ class GoogleMapsClient:
         settings = resolve_google_maps_runtime_settings(env=source)
         self.api_key = str(source.get("GOOGLE_MAPS_API_KEY") or "").strip()
         self.base_url = settings["base_url"]
+        self.geocode_url = settings["geocode_url"]
         if timeout_seconds is not None:
             t_val = float(timeout_seconds)
             if not math.isfinite(t_val) or t_val < MIN_GOOGLE_MAPS_TIMEOUT_SECONDS or t_val > MAX_GOOGLE_MAPS_TIMEOUT_SECONDS:
@@ -918,3 +956,459 @@ class GoogleMapsClient:
             self._log_api_call(origins_str, dest_str, "OK", latency_ms, correlation_id)
 
         return results
+
+    async def geocode_address(
+        self,
+        address: str,
+        *,
+        region: str | None = None,
+        allow_ambiguous: bool = False,
+        tenant_id: str | None = None,
+        entity_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Convert a street address into normalized latitude/longitude coordinates
+        via the Google Maps Geocoding API, handling no-result and ambiguous
+        responses explicitly without logging raw address PII or API keys.
+        """
+        clean_address = validate_geocode_address(address)
+        norm_region = str(region).strip().lower() if isinstance(region, str) and region.strip() else None
+        if norm_region is not None and (len(norm_region) != 2 or not norm_region.isalpha()):
+            raise MapsAPIException("INVALID_REQUEST", "Region must be a 2-letter ccTLD code.")
+
+        resolved_tenant = tenant_id or self.tenant_id
+        resolved_entity = entity_id or self.entity_id
+        resolved_corr = (
+            str(correlation_id).strip()
+            if correlation_id and str(correlation_id).strip()
+            else (self.default_correlation_id or correlation_id_ctx.get() or str(uuid.uuid4()))
+        )
+
+        cache_key = get_geocode_cache_key(clean_address, region=norm_region)
+        try:
+            cached = self.redis.get(cache_key) if self.redis is not None else None
+            if cached:
+                self._record_metric_hit()
+                res = json.loads(cached)
+                if allow_ambiguous or not res.get("ambiguous"):
+                    res["cached"] = True
+                    res["correlation_id"] = resolved_corr
+                    if resolved_tenant is not None:
+                        res["tenant_id"] = resolved_tenant
+                    if resolved_entity is not None:
+                        res["entity_id"] = resolved_entity
+                    return res
+        except Exception:
+            pass
+
+        if self.cb.is_open() or not self.api_key:
+            raise MapsAPIException(
+                "maps_unavailable",
+                "Circuit breaker is open or Google Maps API key is missing",
+            )
+        if not self.rate_limiter.allow_request():
+            raise MapsAPIException("maps_quota", "Rate limit exceeded (rate limiter)")
+
+        params: dict[str, str] = {
+            "address": clean_address,
+            "key": self.api_key,
+        }
+        if norm_region:
+            params["region"] = norm_region
+
+        start_time = time.time()
+        delay = 1.0
+        response_data: dict[str, Any] | None = None
+        last_attempt = max(1, int(self.max_retries)) - 1
+
+        for attempt in range(max(1, int(self.max_retries))):
+            try:
+                self._record_metric_call()
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
+                    async with session.get(self.geocode_url, params=params) as resp:
+                        if resp.status == 200:
+                            response_data = await resp.json()
+                            break
+                        elif resp.status == 429:
+                            if attempt == last_attempt:
+                                raise MapsAPIException("maps_quota", "Rate limit exceeded (429)")
+                            await asyncio.sleep(delay)
+                            delay *= 2.0
+                        else:
+                            if attempt == last_attempt:
+                                raise MapsAPIException("maps_error", f"HTTP error status: {resp.status}")
+                            break
+            except MapsAPIException:
+                raise
+            except Exception as exc:
+                if attempt == last_attempt:
+                    safe_err = _sanitize_maps_error(exc)
+                    logger.error(
+                        "Google Maps Geocoding API request failed after %s attempts: %s",
+                        last_attempt + 1,
+                        safe_err,
+                        extra={
+                            "tenant_id": resolved_tenant,
+                            "entity_id": resolved_entity,
+                            "correlation_id": resolved_corr,
+                            "provider": "Google Maps",
+                            "operation": "geocode",
+                        },
+                    )
+                    if isinstance(exc, asyncio.TimeoutError):
+                        raise MapsAPIException("maps_timeout", f"Request timed out: {safe_err}")
+                    raise MapsAPIException("maps_unavailable", f"Request failed: {safe_err}")
+                await asyncio.sleep(delay)
+                delay *= 2.0
+
+        if not response_data or not isinstance(response_data, dict):
+            self.cb.record_failure()
+            raise MapsAPIException("maps_unavailable", "No response data received from Google Maps Geocoding API")
+
+        latency_ms = int((time.time() - start_time) * 1000)
+        provider_status = str(response_data.get("status") or "UNKNOWN").upper()
+
+        if provider_status == "ZERO_RESULTS":
+            self.cb.record_success()
+            self._record_metric_latency(latency_ms / 1000.0)
+            logger.info(
+                "Google Maps geocode completed with no results",
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "geocode",
+                    "provider_status": "ZERO_RESULTS",
+                    "resolution_status": "NO_RESULT",
+                    "latency_ms": latency_ms,
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            return {
+                "status": "SUPPORTED",
+                "operation": "geocode",
+                "result": "latitude_longitude",
+                "provider": "Google Maps",
+                "provider_status": "ZERO_RESULTS",
+                "resolution_status": "NO_RESULT",
+                "ambiguous": False,
+                "latitude": None,
+                "longitude": None,
+                "formatted_address": None,
+                "place_id": None,
+                "location_type": None,
+                "candidates": [],
+                "cached": False,
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
+        if provider_status != "OK":
+            self.cb.record_failure()
+            logger.warning(
+                "Google Maps geocode failed with provider status=%s",
+                provider_status,
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "geocode",
+                    "provider_status": provider_status,
+                    "latency_ms": latency_ms,
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            raise MapsAPIException(
+                provider_status,
+                _sanitize_maps_error(response_data.get("error_message") or provider_status),
+            )
+
+        raw_results = response_data.get("results") or []
+        candidates: list[dict[str, Any]] = []
+        for item in raw_results[:5]:
+            if not isinstance(item, dict):
+                continue
+            geom = item.get("geometry") or {}
+            loc = geom.get("location") or {}
+            try:
+                lat = float(loc["lat"])
+                lng = float(loc["lng"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(lat) and math.isfinite(lng) and -90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+                continue
+            candidates.append(
+                {
+                    "latitude": round(lat, 7),
+                    "longitude": round(lng, 7),
+                    "formatted_address": str(item.get("formatted_address") or "")[:255] or None,
+                    "place_id": str(item.get("place_id") or "")[:128] or None,
+                    "location_type": str(geom.get("location_type") or "") or None,
+                    "partial_match": bool(item.get("partial_match", False)),
+                }
+            )
+
+        if not candidates:
+            self.cb.record_success()
+            return {
+                "status": "SUPPORTED",
+                "operation": "geocode",
+                "result": "latitude_longitude",
+                "provider": "Google Maps",
+                "provider_status": "ZERO_RESULTS",
+                "resolution_status": "NO_RESULT",
+                "ambiguous": False,
+                "latitude": None,
+                "longitude": None,
+                "formatted_address": None,
+                "place_id": None,
+                "location_type": None,
+                "candidates": [],
+                "cached": False,
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
+        is_ambiguous = len(candidates) > 1 or bool(candidates[0].get("partial_match"))
+        self.cb.record_success()
+        self._record_metric_latency(latency_ms / 1000.0)
+
+        if is_ambiguous and not allow_ambiguous:
+            logger.info(
+                "Google Maps geocode returned ambiguous match (candidates=%s)",
+                len(candidates),
+                extra={
+                    "provider": "Google Maps",
+                    "operation": "geocode",
+                    "provider_status": provider_status,
+                    "resolution_status": "AMBIGUOUS",
+                    "latency_ms": latency_ms,
+                    "tenant_id": resolved_tenant,
+                    "entity_id": resolved_entity,
+                    "correlation_id": resolved_corr,
+                },
+            )
+            return {
+                "status": "SUPPORTED",
+                "operation": "geocode",
+                "result": "latitude_longitude",
+                "provider": "Google Maps",
+                "provider_status": provider_status,
+                "resolution_status": "AMBIGUOUS",
+                "ambiguous": True,
+                "latitude": None,
+                "longitude": None,
+                "formatted_address": None,
+                "place_id": None,
+                "location_type": None,
+                "candidates": candidates,
+                "cached": False,
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            }
+
+        best = candidates[0]
+        resolved_payload: dict[str, Any] = {
+            "status": "SUPPORTED",
+            "operation": "geocode",
+            "result": "latitude_longitude",
+            "provider": "Google Maps",
+            "provider_status": provider_status,
+            "resolution_status": "RESOLVED",
+            "ambiguous": is_ambiguous,
+            "latitude": best["latitude"],
+            "longitude": best["longitude"],
+            "formatted_address": best["formatted_address"],
+            "place_id": best["place_id"],
+            "location_type": best["location_type"],
+            "candidates": candidates,
+            "cached": False,
+            "tenant_id": resolved_tenant,
+            "entity_id": resolved_entity,
+            "correlation_id": resolved_corr,
+        }
+
+        try:
+            if self.redis is not None and not is_ambiguous:
+                self.redis.setex(cache_key, 3600, json.dumps(resolved_payload))
+        except Exception:
+            pass
+
+        logger.info(
+            "Google Maps geocode resolved address",
+            extra={
+                "provider": "Google Maps",
+                "operation": "geocode",
+                "provider_status": provider_status,
+                "resolution_status": "RESOLVED",
+                "latency_ms": latency_ms,
+                "tenant_id": resolved_tenant,
+                "entity_id": resolved_entity,
+                "correlation_id": resolved_corr,
+            },
+        )
+        return resolved_payload
+
+
+def persist_job_geocoded_coordinates(
+    db,
+    *,
+    job_id: int,
+    tenant_id: str,
+    geocode_result: Mapping[str, Any],
+    actor_id: str = "system",
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Persist geocoded coordinates onto the authoritative Job record only after
+    strict tenant validation and unambiguous coordinate resolution.
+    """
+    from ..models import AuditEvent, Job
+
+    norm_tenant = str(tenant_id or "").strip()
+    if not norm_tenant:
+        raise ValueError("tenant_id must not be empty.")
+
+    job = (
+        db.query(Job)
+        .filter(Job.id == int(job_id), Job.tenant_id == norm_tenant)
+        .first()
+    )
+    if job is None:
+        raise ValueError("Job not found for tenant.")
+
+    res_status = str(geocode_result.get("resolution_status") or "").upper()
+    lat = geocode_result.get("latitude")
+    lng = geocode_result.get("longitude")
+    if res_status != "RESOLVED" or lat is None or lng is None:
+        raise ValueError(
+            f"Cannot persist non-resolved geocode result (status={res_status or 'UNKNOWN'})."
+        )
+
+    lat_f = float(lat)
+    lng_f = float(lng)
+    if not (math.isfinite(lat_f) and math.isfinite(lng_f) and -90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0):
+        raise ValueError("Geocoded coordinates are out of valid bounds.")
+
+    formatted = geocode_result.get("formatted_address")
+    job.site_latitude = lat_f
+    job.site_longitude = lng_f
+    if formatted:
+        job.site_address = str(formatted)[:255]
+
+    safe_corr = (
+        str(correlation_id).strip()
+        if correlation_id and str(correlation_id).strip()
+        else str(geocode_result.get("correlation_id") or uuid.uuid4())
+    )
+    db.add(
+        AuditEvent(
+            event_type="job_location_geocoded",
+            tech_id="system",
+            tenant_id=norm_tenant,
+            old_status=job.status,
+            new_status=job.status,
+            reason=f"Geocoded via Google Maps ({geocode_result.get('provider_status', 'OK')})",
+            job_id=str(job.id),
+            actor_id=str(actor_id or "system")[:100],
+            details={
+                "provider": "Google Maps",
+                "provider_status": geocode_result.get("provider_status"),
+                "place_id": geocode_result.get("place_id"),
+                "location_type": geocode_result.get("location_type"),
+                "site_latitude": lat_f,
+                "site_longitude": lng_f,
+            },
+            timestamp=datetime.now(timezone.utc),
+            correlation_id=safe_corr[:36],
+        )
+    )
+    db.commit()
+    db.refresh(job)
+    return {
+        "job_id": job.id,
+        "tenant_id": norm_tenant,
+        "site_latitude": job.site_latitude,
+        "site_longitude": job.site_longitude,
+        "site_address": job.site_address,
+        "persisted": True,
+        "correlation_id": safe_corr,
+    }
+
+
+def get_geocoding_status() -> dict[str, str]:
+    """Return canonical status contract for Add geocoding support."""
+    return dict(DEFAULT_GEOCODING_CONFIG)
+
+
+def get_geocoding_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Return geocoding runtime configuration and supported validation rules."""
+    settings = resolve_google_maps_runtime_settings(env=env)
+    creds = validate_google_maps_credentials(
+        env=env,
+        strict=False,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        "status": "SUPPORTED",
+        "operation": "geocode",
+        "result": "latitude_longitude",
+        "provider": "Google Maps",
+        "geocode_url": settings["geocode_url"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "max_retries": settings["max_retries"],
+        "handles_zero_results": True,
+        "handles_ambiguous_results": True,
+        "authoritative_model": "Job",
+        "credentials": creds,
+        "default_contract": dict(DEFAULT_GEOCODING_CONFIG),
+    }
+
+
+def add_geocoding_support(
+    *,
+    address: str | None = None,
+    tenant_id: str | None = None,
+    entity_id: str | None = None,
+    correlation_id: str | None = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """
+    Canonical entrypoint for Add geocoding support.
+    Expected Output (JSON):
+    {
+        "status": "SUPPORTED",
+        "operation": "geocode",
+        "result": "latitude_longitude"
+    }
+    """
+    if not run_checks and address is None:
+        return dict(DEFAULT_GEOCODING_CONFIG)
+
+    clean_address = validate_geocode_address(address) if address is not None else None
+    cfg = get_geocoding_config(
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+    )
+    return {
+        **dict(DEFAULT_GEOCODING_CONFIG),
+        "validated_address_length": len(clean_address) if clean_address is not None else 0,
+        "tenant_id": tenant_id,
+        "entity_id": entity_id,
+        "correlation_id": cfg["credentials"]["correlation_id"],
+        "config": cfg,
+    }
+
+
+AddGeocodingSupport = add_geocoding_support
+Add_geocoding_support = add_geocoding_support

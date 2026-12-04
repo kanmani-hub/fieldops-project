@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query,status, BackgroundTasks
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, Query, status, BackgroundTasks
 from typing import Optional
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -5142,3 +5142,98 @@ def get_customer_signature_endpoint(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="You are not authorized to view customer signatures",
     )
+
+
+class JobGeocodeRequest(BaseModel):
+    address: Optional[str] = None
+    region: Optional[str] = None
+    allow_ambiguous: bool = False
+    persist: bool = True
+
+
+@router.post("/{job_id}/geocode")
+async def geocode_job_location_endpoint(
+    job_id: int,
+    payload: Optional[JobGeocodeRequest] = None,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    current_user: AuthenticatedUser = Depends(
+        require_any_job_permission(Permission.JOBS_VIEW_ALL)
+    ),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """
+    Geocode a tenant-owned Job address via Google Maps and persist normalized
+    coordinates onto the authoritative Job record only when cleanly resolved.
+    """
+    from app.services.google_maps_client import (
+        GoogleMapsClient,
+        MapsAPIException,
+        persist_job_geocoded_coordinates,
+    )
+
+    job = (
+        db.query(Job)
+        .filter(
+            Job.id == job_id,
+            Job.tenant_id == current_user.tenant_id,
+        )
+        .first()
+    )
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found",
+        )
+
+    req = payload or JobGeocodeRequest()
+    target_address = req.address if req.address is not None else job.location
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=str(job.id),
+        correlation_id=correlation_id,
+    )
+    try:
+        geo = await client.geocode_address(
+            target_address,
+            region=req.region,
+            allow_ambiguous=req.allow_ambiguous,
+            tenant_id=current_user.tenant_id,
+            entity_id=str(job.id),
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        code = str(exc.status_code or "").upper()
+        if code == "INVALID_REQUEST":
+            http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        elif code in {"MAPS_QUOTA", "OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"}:
+            http_status = status.HTTP_429_TOO_MANY_REQUESTS
+        elif code == "MAPS_TIMEOUT":
+            http_status = status.HTTP_504_GATEWAY_TIMEOUT
+        else:
+            http_status = status.HTTP_503_SERVICE_UNAVAILABLE
+        raise HTTPException(
+            status_code=http_status,
+            detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+        ) from exc
+
+    persisted_info = None
+    if req.persist and geo.get("resolution_status") == "RESOLVED":
+        persisted_info = persist_job_geocoded_coordinates(
+            db,
+            job_id=job.id,
+            tenant_id=current_user.tenant_id,
+            geocode_result=geo,
+            actor_id=str(current_user.user_id),
+            correlation_id=geo.get("correlation_id"),
+        )
+
+    return {
+        **geo,
+        "job_id": job.id,
+        "persisted": bool(persisted_info and persisted_info.get("persisted")),
+        "site_latitude": persisted_info["site_latitude"] if persisted_info else job.site_latitude,
+        "site_longitude": persisted_info["site_longitude"] if persisted_info else job.site_longitude,
+        "site_address": persisted_info["site_address"] if persisted_info else job.site_address,
+    }
