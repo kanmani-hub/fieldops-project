@@ -1,0 +1,55 @@
+{
+  "expo": {
+    "name": "FieldOps Customer",
+    "slug": "fieldops-customer",
+    "version": "1.0.0",
+    "scheme": "fieldopscustomer",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Allow FieldOps to confirm your service address and find nearby technicians.",
+          "isAndroidBackgroundLocationEnabled": false,
+          "isAndroidForegroundServiceEnabled": false
+        }
+      ]
+    ],
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#06432E"
+    },
+    "android": {
+      "package": "com.fieldops.customer",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "INTERNET"
+      ],
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#06432E"
+      }
+    },
+    "ios": {
+      "bundleIdentifier": "com.fieldops.customer",
+      "supportsTablet": true,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSLocationWhenInUseUsageDescription": "FieldOps uses your location to confirm the service address you choose and match nearby technicians."
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "static",
+      "favicon": "./assets/icon.png"
+    },
+    "extra": {
+      "router": {}
+    }
+  }
+}

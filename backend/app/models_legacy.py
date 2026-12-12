@@ -28,7 +28,7 @@ class Technician(Base):
     tech_id = Column(String(36), unique=True, index=True, nullable=True) # Added for heartbeat UUID
     tenant_id = Column(String(50),ForeignKey("organizations.id", ondelete="RESTRICT"), index=True, nullable=True) # Added for tenant isolation
     technician_name = Column(String(100), nullable=False)
-    technician_skill = Column(String(100), nullable=False)
+    technician_skill = Column(String(200), nullable=False)
     certifications_data = Column(JSON, nullable=True)
     technician_location = Column(String(150), nullable=False)
     latitude = Column(Float, nullable=True)

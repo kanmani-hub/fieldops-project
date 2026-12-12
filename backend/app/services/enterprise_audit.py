@@ -66,6 +66,13 @@ def audit_log(
         for tenantless customer audit entries. Organization audit entries
         continue to carry their organization tenant ID.
     """
+    # Organization audit rows require an organization foreign key. Customer
+    # actions that are platform-wide have no tenant and are intentionally not
+    # written to this organization-scoped table.
+    if not tenant_id:
+        logger.info("Skipping organization audit for platform-wide action=%s user=%s", action, user_id)
+        return None
+
     # Auto-extract from request if available
     if request is not None:
         if ip_address is None:

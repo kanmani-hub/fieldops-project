@@ -514,7 +514,7 @@ export const closeJob = async (
       });
       return fallback.data;
     } catch (fallbackError) {
-      handleApiError(error);
+      handleApiError(fallbackError);
     }
   }
 };

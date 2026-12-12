@@ -16,6 +16,7 @@ from app.models import (
     AuditEvent,
     DispatcherNotification,
     InAppNotification,
+    JobAssignment,
     JobPaymentStatus,
     CustomerFeedback,
     SentimentThreadMessage,
@@ -46,6 +47,7 @@ from app.services.cooldown_service import CooldownService
 from app.services.exclusion_service import ExclusionService
 from app.services.skill import SkillScoringService
 from app.services.sla_service import SLAService
+from app.services.sla_policy import ensure_job_sla_deadline
 from app.services.sla_event_producer import SLAEventProducer
 from app.services.workload import WorkloadScoringService
 from app.services.composite import CompositeScoringService
@@ -638,6 +640,7 @@ def create_job(
             attempt_count=job.attempt_count or 0,
             notification_event_version=1,
         )
+        ensure_job_sla_deadline(db, new_job)
 
         db.add(new_job)
         db.flush()
@@ -2473,6 +2476,7 @@ async def assign_job(
         job.assigned_technician_id = tech.technician_id
         job.assigned_at = datetime.now(timezone.utc)
         job.status = "ASSIGNED"
+        ensure_job_sla_deadline(db, job)
         tech.current_jobs = (tech.current_jobs or 0) + 1
 
         override_log = AssignmentOverride(
@@ -4808,12 +4812,32 @@ def close_job_endpoint(
             detail="Only technicians can close jobs",
         )
 
-    # Resolve the job inside the authenticated tenant.
+    # Resolve the technician and job, then prove the cross-organization
+    # assignment from JobAssignment. A marketplace force-assignment can
+    # legitimately pair a job with a technician from another tenant.
+    technician = get_technician_for_current_user(db, current_user)
+    if not technician:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Technician record not found",
+        )
+
+    authorized_assignment = (
+        db.query(JobAssignment.id)
+        .filter(
+            JobAssignment.job_id == Job.id,
+            JobAssignment.tenant_id == str(current_user.tenant_id),
+            JobAssignment.technician_id == technician.technician_id,
+            JobAssignment.status.in_(["ACCEPTED", "ASSIGNED", "FORCE_ASSIGNED"]),
+            JobAssignment.assigned_at.isnot(None),
+        )
+        .exists()
+    )
     job = (
         db.query(Job)
         .filter(
             Job.id == job_id,
-            Job.tenant_id == current_user.tenant_id,
+            or_(Job.tenant_id == str(current_user.tenant_id), authorized_assignment),
         )
         .first()
     )
@@ -4824,20 +4848,23 @@ def close_job_endpoint(
             detail="Job not found",
         )
 
-    # Resolve the authenticated technician.
-    technician = get_technician_for_current_user(
-        db,
-        current_user,
-    )
-
-    if not technician:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Technician record not found",
+    # Verify both the technician ID and its tenant-specific assignment row.
+    assignment = (
+        db.query(JobAssignment.id)
+        .filter(
+            JobAssignment.job_id == job.id,
+            JobAssignment.tenant_id == str(current_user.tenant_id),
+            JobAssignment.technician_id == technician.technician_id,
+            JobAssignment.status.in_(["ACCEPTED", "ASSIGNED", "FORCE_ASSIGNED"]),
+            JobAssignment.assigned_at.isnot(None),
         )
-
-    # Make sure this technician is assigned to the job.
-    if job.assigned_technician_id != technician.technician_id:
+        .first()
+    )
+    legacy_same_tenant_assignment = (
+        str(job.tenant_id) == str(current_user.tenant_id)
+        and job.assigned_technician_id == technician.technician_id
+    )
+    if job.assigned_technician_id != technician.technician_id or not (assignment or legacy_same_tenant_assignment):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This job is not assigned to you",

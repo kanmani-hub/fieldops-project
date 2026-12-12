@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#023c69</color>
+    <color name="iconBackground">#002A20</color>
+    <color name="splashscreen_background">#002A20</color>
+    <integer name="react_native_dev_server_port">8081</integer>
+    <string name="app_name">FieldOps</string>
+    <string name="expo_splash_screen_resize_mode" translatable="false">contain</string>
+    <string name="gcm_defaultSenderId" translatable="false">738990799004</string>
+    <string name="google_api_key" translatable="false">AIzaSyBAqRV42ZCbqnYvM-s4J_9ap5ttUPGxY-A</string>
+    <string name="google_app_id" translatable="false">1:738990799004:android:039c71cca8b12df2cc9559</string>
+    <string name="google_crash_reporting_api_key" translatable="false">AIzaSyBAqRV42ZCbqnYvM-s4J_9ap5ttUPGxY-A</string>
+    <string name="google_storage_bucket" translatable="false">fieldops-687ab.firebasestorage.app</string>
+    <string name="project_id" translatable="false">fieldops-687ab</string>
+    <string name="react_native_dev_server_ip" translatable="false">192.168.1.21</string>
+    <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
+    <item name="colorPrimary">@color/colorPrimary</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+  </style>
+    <style name="Theme.App.SplashScreen" parent="Theme.SplashScreen">
+    <item name="windowSplashScreenBackground">@color/splashscreen_background</item>
+    <item name="windowSplashScreenAnimatedIcon">@drawable/splashscreen_logo</item>
+    <item name="postSplashScreenTheme">@style/AppTheme</item>
+    <item name="android:windowSplashScreenBehavior">icon_preferred</item>
+  </style>
+</resources>

@@ -95,6 +95,9 @@ class PlanningGraphState(TypedDict, total=False):
     all_ranked_technicians: List[TopTechnicianRecommendation]
     excluded_candidates: List[Dict[str, Any]]
     excluded_technician_ids: List[int]
+    availability_anchors: List[str]
+    skill_eligible_count: int
+    appointment_blocked_count: int
 
     # Planning output
     job_id: Optional[str | int]

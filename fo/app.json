@@ -6,7 +6,6 @@
     "version": "1.0.0",
     "scheme": "fieldops",
     "orientation": "portrait",
-    "userInterfaceStyle": "light",
 
     "icon": "./assets/icon/icon.png",
 
@@ -15,12 +14,30 @@
       "expo-secure-store",
       "expo-font",
       [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow FieldOps to capture photos of work and job completion.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      [
         "expo-location",
         {
           "locationAlwaysAndWhenInUsePermission": "Allow FieldOps to access your location for technician availability and active job tracking.",
           "locationWhenInUsePermission": "Allow FieldOps to access your location while using the app.",
+          "locationAlwaysPermission": "Allow FieldOps to share your location during active technician jobs, including when the app is in the background.",
           "isAndroidBackgroundLocationEnabled": true,
-          "isAndroidForegroundServiceEnabled": true
+          "isAndroidForegroundServiceEnabled": true,
+          "isIosBackgroundLocationEnabled": true
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/icon/icon.png",
+          "color": "#078B36",
+          "defaultChannel": "fieldops_job_assignments_v2"
         }
       ],
       [
@@ -34,11 +51,14 @@
     "android": {
       "package": "com.fieldops.fo",
       "permissions": [
+        "CAMERA",
         "ACCESS_COARSE_LOCATION",
         "ACCESS_FINE_LOCATION",
         "ACCESS_BACKGROUND_LOCATION",
         "FOREGROUND_SERVICE",
-        "FOREGROUND_SERVICE_LOCATION"
+        "FOREGROUND_SERVICE_LOCATION",
+        "POST_NOTIFICATIONS",
+        "VIBRATE"
       ],
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon/icon.png",
@@ -50,7 +70,14 @@
       "bundleIdentifier": "com.fieldops.fo",
       "supportsTablet": true,
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSCameraUsageDescription": "FieldOps uses the camera to capture job evidence and completion photos.",
+        "NSLocationWhenInUseUsageDescription": "FieldOps uses your location to match nearby jobs and guide you to service locations.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "During active jobs, FieldOps shares technician location with the customer and dispatch team, including while the app is in the background.",
+        "UIBackgroundModes": [
+          "location",
+          "remote-notification"
+        ]
       }
     },
 
@@ -60,11 +87,7 @@
 
     "extra": {
       "router": {}
-    },
-
-    "androidStatusBar": {
-      "backgroundColor": "#078B36",
-      "barStyle": "light-content"
     }
+
   }
 }

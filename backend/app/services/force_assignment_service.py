@@ -6,10 +6,13 @@ This service is called only after normal broadcast offers are terminal.
 It does not replace accept_broadcast_offer().
 
 Rules:
-- Candidate identities are tenant-scoped.
+- Candidate identities are tenant-scoped, and active provider organizations
+  can supply matching technicians for the marketplace fallback.
 - Explicitly rejected technicians are excluded.
 - Timed-out technicians may be reconsidered.
-- Current GPS must be fresh.
+- Live GPS is preferred; saved technician or organization coordinates are
+  used when force assignment has to proceed without a fresh ping.
+- The final forced fallback may exceed the normal workload cap.
 - OFFLINE technicians can be considered when tenant policy allows it.
 - Appointment duration defaults to 3 hours.
 - Travel feasibility uses a configurable average speed estimate.
@@ -262,7 +265,80 @@ def _get_fresh_gps(technician, field_operations: dict) -> dict | None:
         "longitude": longitude,
         "last_ping": last_ping,
         "age_seconds": age_seconds,
+        "source": "live_gps",
     }
+
+
+def _get_force_assignment_location(db, technician, field_operations: dict) -> dict | None:
+    """Use live GPS when possible, then saved technician or organization coordinates."""
+    fresh = _get_fresh_gps(technician, field_operations)
+    if fresh is not None:
+        return fresh
+
+    last_ping = _as_utc(getattr(technician, "last_ping", None))
+    saved_pairs = [
+        (
+            getattr(technician, "latitude", None),
+            getattr(technician, "longitude", None),
+            "saved_technician_coordinates",
+        )
+    ]
+    saved_location = str(getattr(technician, "technician_location", "") or "")
+    if "," in saved_location:
+        latitude_text, longitude_text = saved_location.split(",", 1)
+        saved_pairs.append((latitude_text.strip(), longitude_text.strip(), "saved_technician_location"))
+
+    organization = None
+    for latitude_value, longitude_value, source in saved_pairs:
+        try:
+            latitude = float(latitude_value)
+            longitude = float(longitude_value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if (
+            math.isfinite(latitude)
+            and math.isfinite(longitude)
+            and -90 <= latitude <= 90
+            and -180 <= longitude <= 180
+        ):
+            return {
+                "latitude": latitude,
+                "longitude": longitude,
+                "last_ping": last_ping,
+                "age_seconds": (
+                    (datetime.now(timezone.utc) - last_ping).total_seconds()
+                    if last_ping is not None
+                    else None
+                ),
+                "source": source,
+            }
+
+    organization = (
+        db.query(models.Organization)
+        .filter(models.Organization.id == str(technician.tenant_id))
+        .first()
+    )
+    if organization is not None:
+        try:
+            latitude = float(organization.site_latitude)
+            longitude = float(organization.site_longitude)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if (
+            math.isfinite(latitude)
+            and math.isfinite(longitude)
+            and -90 <= latitude <= 90
+            and -180 <= longitude <= 180
+        ):
+            return {
+                "latitude": latitude,
+                "longitude": longitude,
+                "last_ping": None,
+                "age_seconds": None,
+                "source": "organization_coordinates",
+            }
+
+    return None
 
 
 # ---------------------------------------------------------------------
@@ -376,6 +452,13 @@ def _check_existing_appointments(
             continue
 
         existing_start, existing_end = existing_window
+
+        # Keep forced dispatch aligned with marketplace planning: an
+        # appointment blocks new starts through two hours on either side.
+        if abs((existing_start - target_start).total_seconds()) <= 2 * 60 * 60:
+            return False, (
+                f"Appointment buffer overlaps with job {existing_job.id}"
+            )
 
         # Direct overlap.
         if (
@@ -603,12 +686,6 @@ def try_force_assign_job(
         _collect_candidate_identities(dispatch_state)
     )
 
-    if not candidate_identities:
-        return {
-            "assigned": False,
-            "reason": "No previously ranked candidates available",
-        }
-
     ranked_candidates = []
 
     with SessionLocal() as db:
@@ -627,15 +704,38 @@ def try_force_assign_job(
                 "reason": "Job not found",
             }
 
-        # Job.tenant_id is the service-provider organization.
-        # customer_tenant_id may identify the originating customer and
-        # must not be used to select the technician's tenant.
+        # Job.tenant_id is the initially selected provider. The marketplace
+        # may force-assign to another provider that offers this exact service.
         job_tenant_id = str(getattr(job, "tenant_id", None) or "").strip()
         if not job_tenant_id:
             return {
                 "assigned": False,
                 "reason": "Job has no service-provider tenant; refusing cross-tenant assignment",
             }
+
+        # Planning uses catalog offerings for normal dispatch. The final
+        # force-assignment fallback may use any active organization with a
+        # technician whose skill matches the job, even if that organization
+        # does not list the exact catalog issue.
+        tenant_technicians = (
+            db.query(models.Technician.tenant_id, models.Technician.technician_id)
+            .join(
+                models.Organization,
+                models.Organization.id == models.Technician.tenant_id,
+            )
+            .filter(
+                models.Organization.status == "ACTIVE",
+                models.Organization.deleted_at.is_(None),
+                models.Technician.tenant_id.isnot(None),
+                models.Technician.technician_skill.isnot(None),
+            )
+            .all()
+        )
+        candidate_identities = {
+            (str(row[0]), int(row[1]))
+            for row in tenant_technicians
+            if row and row[0] is not None and row[1] is not None
+        }
 
         if getattr(job, "assigned_technician_id", None) is not None:
             return {
@@ -677,25 +777,13 @@ def try_force_assign_job(
 
         rejected_count = 0
         gps_rejected_count = 0
+        location_fallback_count = 0
         workload_rejected_count = 0
+        workload_override_count = 0
         skill_rejected_count = 0
         schedule_rejected_count = 0
 
         for tenant_id, technician_id in sorted(candidate_identities):
-            # Enforce service-provider tenant isolation before querying or
-            # evaluating a candidate. Technician IDs alone are not enough.
-            if tenant_id != job_tenant_id:
-                logger.warning(
-                    "force_assignment_cross_tenant_candidate_rejected "
-                    "job_id=%s job_tenant_id=%s candidate_tenant_id=%s "
-                    "technician_id=%s",
-                    job_id,
-                    job_tenant_id,
-                    tenant_id,
-                    technician_id,
-                )
-                continue
-
             if (tenant_id, technician_id) in rejected_identities:
                 rejected_count += 1
                 continue
@@ -724,6 +812,9 @@ def try_force_assign_job(
                 getattr(technician, "technician_status", "") or ""
             ).strip().upper()
 
+            if technician_status in {"DEACTIVATED", "SUSPENDED"}:
+                continue
+
             allow_offline = field_operations.get(
                 "allow_offline_force_assignment",
                 True,
@@ -732,7 +823,8 @@ def try_force_assign_job(
             if technician_status == "OFFLINE" and not allow_offline:
                 continue
 
-            gps = _get_fresh_gps(
+            gps = _get_force_assignment_location(
+                db,
                 technician,
                 field_operations,
             )
@@ -740,14 +832,24 @@ def try_force_assign_job(
             if gps is None:
                 gps_rejected_count += 1
                 continue
+            if gps.get("source") != "live_gps":
+                location_fallback_count += 1
 
             if not _has_required_skill(job, technician):
                 skill_rejected_count += 1
                 continue
 
-            if not _has_workload_capacity(technician):
-                workload_rejected_count += 1
-                continue
+            current_jobs = max(
+                0,
+                int(getattr(technician, "current_jobs", 0) or 0),
+            )
+            workload_limit = max(
+                1,
+                int(getattr(technician, "max_jobs", 5) or 5),
+            )
+            workload_overridden = current_jobs >= workload_limit
+            if workload_overridden:
+                workload_override_count += 1
 
             schedule_ok, schedule_reason = (
                 _check_existing_appointments(
@@ -782,12 +884,9 @@ def try_force_assign_job(
                 schedule_rejected_count += 1
                 continue
 
-            current_jobs = int(
-                getattr(technician, "current_jobs", 0) or 0
-            )
-
-            # Nearest technician first; workload and original
-            # Planning rank break ties.
+            # Prefer the least-loaded qualified technician first. Distance
+            # and original Planning rank break ties so repeated forced jobs
+            # spread across equally loaded technicians.
             candidate_rank = 9999
 
             for candidate in (
@@ -809,18 +908,21 @@ def try_force_assign_job(
                 "gps": gps,
                 "distance_km": distance_km,
                 "current_jobs": current_jobs,
+                "workload_limit": workload_limit,
+                "workload_overridden": workload_overridden,
                 "rank": candidate_rank,
             })
 
         logger.info(
             "force_assignment_candidate_scan job_id=%s "
-            "total=%s rejected=%s stale_gps=%s "
-            "workload=%s skill=%s schedule=%s eligible=%s",
+            "total=%s rejected=%s no_location=%s location_fallbacks=%s "
+            "workload_overrides=%s skill=%s schedule=%s eligible=%s",
             job_id,
             len(candidate_identities),
             rejected_count,
             gps_rejected_count,
-            workload_rejected_count,
+            location_fallback_count,
+            workload_override_count,
             skill_rejected_count,
             schedule_rejected_count,
             len(ranked_candidates),
@@ -833,14 +935,15 @@ def try_force_assign_job(
                 "rejected_count": rejected_count,
                 "stale_gps_count": gps_rejected_count,
                 "workload_rejected_count": workload_rejected_count,
+                "workload_override_count": workload_override_count,
                 "skill_rejected_count": skill_rejected_count,
                 "schedule_rejected_count": schedule_rejected_count,
             }
 
         ranked_candidates.sort(
             key=lambda item: (
-                item["distance_km"],
                 item["current_jobs"],
+                item["distance_km"],
                 item["rank"],
             )
         )
@@ -868,11 +971,16 @@ def try_force_assign_job(
             }
         current_workload = max(0, int(locked_technician.current_jobs or 0))
         workload_limit = max(1, int(locked_technician.max_jobs or 5))
-        if current_workload >= workload_limit:
-            return {
-                "assigned": False,
-                "reason": "Selected technician reached the workload limit",
-            }
+        workload_overridden = current_workload >= workload_limit
+        if workload_overridden:
+            logger.warning(
+                "force_assignment_workload_override job_id=%s technician_id=%s tenant_id=%s workload=%s limit=%s",
+                job_id,
+                technician.technician_id,
+                technician.tenant_id,
+                current_workload,
+                workload_limit,
+            )
         locked_technician.current_jobs = current_workload + 1
 
         # Final assignment is committed under the locked Job row.
@@ -999,8 +1107,17 @@ def try_force_assign_job(
                     "assignment_mode": "FORCE_ASSIGNED",
                     "technician_id": technician.technician_id,
                     "technician_tenant_id": str(technician.tenant_id),
+                    "workload_before": current_workload,
+                    "workload_after": current_workload + 1,
+                    "workload_limit": workload_limit,
+                    "workload_overridden": workload_overridden,
                     "distance_km": round(winner["distance_km"], 2),
-                    "gps_last_ping": winner["gps"]["last_ping"].isoformat(),
+                    "gps_last_ping": (
+                        winner["gps"]["last_ping"].isoformat()
+                        if winner["gps"].get("last_ping") is not None
+                        else None
+                    ),
+                    "location_source": winner["gps"].get("source"),
                     "appointment_duration_hours": (
                         DEFAULT_APPOINTMENT_DURATION_HOURS
                     ),
@@ -1025,7 +1142,12 @@ def try_force_assign_job(
                 "technician_tenant_id": str(technician.tenant_id),
                 "technician_name": technician.technician_name,
                 "distance_km": round(winner["distance_km"], 2),
-                "gps_last_ping": winner["gps"]["last_ping"].isoformat(),
+                "gps_last_ping": (
+                    winner["gps"]["last_ping"].isoformat()
+                    if winner["gps"].get("last_ping") is not None
+                    else None
+                ),
+                "location_source": winner["gps"].get("source"),
                 "assigned_at": now.isoformat(),
                 "accepted_at": now.isoformat(),
             },

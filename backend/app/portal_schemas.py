@@ -102,6 +102,8 @@ class CustomerProfileCreate(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
     pincode: Optional[str] = None
+    latitude: Optional[float] = Field(None, ge=-90, le=90)
+    longitude: Optional[float] = Field(None, ge=-180, le=180)
     company_name: Optional[str] = None
 
     @field_validator("full_name")
@@ -194,6 +196,8 @@ class CustomerProfileResponse(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
     pincode: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     company_name: Optional[str] = None
     profile_completed: bool
     email: Optional[str] = None
@@ -217,6 +221,7 @@ class ServiceRequestCreate(BaseModel):
     preferred_visit_date: Optional[date] = None
     preferred_service_time: Optional[time] = None
     preferred_visit_time: Optional[str] = None
+    customer_selected_alternate_slot: bool = False
     images: Optional[List[str]] = Field(default_factory=list)
     location: Optional[str] = None
     contact_number: Optional[str] = None

@@ -1,4 +1,4 @@
-"""Regression tests for provider service-catalogue filtering in the Planning Agent.
+"""Regression tests for cross-organization skill-based Planning candidates.
 
 These tests exercise the organization-discovery node directly. The fake database
 returns rows for each ORM model and applies the active-offering predicate in the
@@ -130,7 +130,7 @@ def _run_organization_node(db: _FakeDatabase, *, marketplace: bool = True,
         return planning_graph.find_nearest_organizations_node(state)
 
 
-def test_marketplace_booking_only_includes_provider_with_exact_active_offering() -> None:
+def test_marketplace_dispatch_includes_skill_provider_without_exact_catalog_issue() -> None:
     db = _FakeDatabase(
         technicians=[
             _technician("provider-a", 1),
@@ -148,10 +148,13 @@ def test_marketplace_booking_only_includes_provider_with_exact_active_offering()
 
     result = _run_organization_node(db)
 
-    assert [item["id"] for item in result["eligible_organizations"]] == [
-        "provider-a"
-    ]
-    assert ServiceCatalogItem in db.queried_model_types()
+    assert {item["id"] for item in result["eligible_organizations"]} == {
+        "provider-a",
+        "provider-b",
+    }
+    # The customer request route validates that an active provider offers the
+    # exact catalog issue. Planning then fans out to cross-org skill matches.
+    assert ServiceCatalogItem not in db.queried_model_types()
 
 
 def test_multiple_providers_with_the_same_active_offering_are_both_eligible() -> None:
@@ -178,7 +181,7 @@ def test_multiple_providers_with_the_same_active_offering_are_both_eligible() ->
     }
 
 
-def test_inactive_offering_does_not_make_provider_eligible() -> None:
+def test_inactive_exact_offering_does_not_block_skill_based_dispatch_candidate() -> None:
     db = _FakeDatabase(
         technicians=[_technician("provider-a", 1)],
         offerings=[_offering("provider-a", is_active=False)],
@@ -187,14 +190,13 @@ def test_inactive_offering_does_not_make_provider_eligible() -> None:
 
     result = _run_organization_node(db)
 
-    assert result["eligible_organizations"] == []
-    offering_query = next(
-        query for query in db.queries if query.model is ServiceCatalogItem
-    )
-    assert offering_query.filter_calls, "The active-offering filter must be applied."
+    assert [item["id"] for item in result["eligible_organizations"]] == [
+        "provider-a"
+    ]
+    assert ServiceCatalogItem not in db.queried_model_types()
 
 
-def test_marketplace_booking_without_category_or_issue_fails_closed() -> None:
+def test_dispatch_can_match_trade_without_catalog_category_or_issue_metadata() -> None:
     db = _FakeDatabase(
         technicians=[_technician("provider-a", 1)],
         offerings=[_offering("provider-a")],
@@ -203,7 +205,9 @@ def test_marketplace_booking_without_category_or_issue_fails_closed() -> None:
 
     result = _run_organization_node(db, include_taxonomy=False)
 
-    assert result["eligible_organizations"] == []
+    assert [item["id"] for item in result["eligible_organizations"]] == [
+        "provider-a"
+    ]
     assert ServiceCatalogItem not in db.queried_model_types()
 
 

@@ -37,6 +37,7 @@ import OverrideWarning from "../components/notifications/OverrideWarning";
 import PlanningJobFilters, {
   type PlanningJobFilterValues,
 } from "../components/dispatch/PlanningJobFilters";
+import SLAJobDetails from "../components/dispatch/SLAJobDetails";
 import DispatchQueueTable from "../components/dispatch/DispatchQueueTable";
 import CompletedJobsTable from "../components/dispatch/CompletedJobsTable";
 import InProgressJobsTable from "../components/dispatch/InProgressJobsTable";
@@ -273,6 +274,18 @@ const getJobStatusStyle = (status: string): React.CSSProperties => {
     return { ...base, background: "#F1F5F9", color: "#475569", borderColor: "#D8E1EA" };
   }
   return { ...base, background: "#F1F5F9", color: "#475569", borderColor: "#D8E1EA" };
+};
+
+const getOverallSlaSummary = (deadline?: string | null, jobStatus?: string, nowMs = Date.now()) => {
+  const terminal = ["COMPLETED", "COMPLETE", "CLOSED", "CANCELLED", "CANCELED"]
+    .includes((jobStatus || "").trim().toUpperCase().replace(/[\s-]+/g, "_"));
+  if (terminal) return { label: "Review result", color: "#475569", background: "#F1F5F9", border: "#CBD5E1" };
+  if (!deadline) return { label: "No deadline", color: "#64748B", background: "#F8FAFC", border: "#E2E8F0" };
+  const remainingMs = new Date(deadline).getTime() - nowMs;
+  if (!Number.isFinite(remainingMs)) return { label: "Unavailable", color: "#64748B", background: "#F8FAFC", border: "#E2E8F0" };
+  if (remainingMs <= 0) return { label: "Breached", color: "#B91C1C", background: "#FEF2F2", border: "#FECACA" };
+  if (remainingMs <= 15 * 60 * 1000) return { label: "At risk", color: "#A16207", background: "#FFFBEB", border: "#FDE68A" };
+  return { label: "On track", color: "#087B50", background: "#ECFDF3", border: "#BBF7D0" };
 };
 
 const isSkillMatching = (techSkill: string, jobRequiredSkill?: string, jobServiceType?: string): boolean => {
@@ -1230,6 +1243,8 @@ function PlanningDashboard({
   const [totalJobsCount, setTotalJobsCount] = useState(0);
   const [totalJobsLoading, setTotalJobsLoading] = useState(false);
   const [totalJobsPage, setTotalJobsPage] = useState(1);
+  const [expandedSlaJobId, setExpandedSlaJobId] = useState<number | null>(null);
+  const [slaClockNow, setSlaClockNow] = useState(() => Date.now());
   const [plannedAssignments, setPlannedAssignments] = useState<PlannedAssignment[]>([]);
   const [allTechsList, setAllTechsList] = useState<Technician[]>([]);
   const [totalPendingCount, setTotalPendingCount] = useState(0);
@@ -1352,6 +1367,11 @@ function PlanningDashboard({
   const [dispatchQueueCount, setDispatchQueueCount] = useState(0);
   const [inProgressCount, setInProgressCount] = useState(0);
   const [completedCount, setCompletedCount] = useState(0);
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => setSlaClockNow(Date.now()), 30_000);
+    return () => window.clearInterval(intervalId);
+  }, []);
 
   const [declinedJobsList, setDeclinedJobsList] = useState<any[]>([]);
   const [declinedLoading, setDeclinedLoading] = useState(false);
@@ -3385,6 +3405,7 @@ const fetchCompletedCount = async () => {
                         <th style={styles.dashboardTableTh}>Technician Name</th>
                         <th style={styles.dashboardTableTh}>Priority</th>
                         <th style={styles.dashboardTableTh}>Status</th>
+                        <th style={styles.dashboardTableTh}>SLA</th>
                         <th style={styles.dashboardTableTh}>Action</th>
                       </tr>
                     </thead>
@@ -3399,8 +3420,10 @@ const fetchCompletedCount = async () => {
                           .trim()
                           .replace(/[\s_-]+/g, " ")
                           .toUpperCase();
+                        const slaSummary = getOverallSlaSummary(job.sla_deadline, status, slaClockNow);
                         return (
-                          <tr key={job.id} className="dashboard-table-row">
+                          <React.Fragment key={job.id}>
+                          <tr className="dashboard-table-row">
                             <td style={{ ...styles.dashboardTableTd, ...styles.jobIdCell }}>#{job.id}</td>
                             <td style={{ ...styles.dashboardTableTd, ...styles.customerCell }}>
                               <strong>{job.customer_name || "—"}</strong>
@@ -3418,6 +3441,31 @@ const fetchCompletedCount = async () => {
                             <td style={styles.dashboardTableTd}>
                               <button
                                 type="button"
+                                aria-expanded={expandedSlaJobId === job.id}
+                                aria-controls={`sla-details-${job.id}`}
+                                onClick={() => setExpandedSlaJobId((current) => current === job.id ? null : job.id)}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  padding: "5px 9px",
+                                  borderRadius: 999,
+                                  border: `1px solid ${slaSummary.border}`,
+                                  background: slaSummary.background,
+                                  color: slaSummary.color,
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  cursor: "pointer",
+                                  whiteSpace: "nowrap",
+                                  boxShadow: expandedSlaJobId === job.id ? "0 0 0 2px rgba(22, 134, 78, 0.16)" : "none",
+                                }}
+                              >
+                                {slaSummary.label}
+                              </button>
+                            </td>
+                            <td style={styles.dashboardTableTd}>
+                              <button
+                                type="button"
                                 className="icon-action-btn-style"
                                 aria-label={`View Job ${job.id}`}
                                 title={`View Job ${job.id}`}
@@ -3430,6 +3478,14 @@ const fetchCompletedCount = async () => {
                               </button>
                             </td>
                           </tr>
+                          {expandedSlaJobId === job.id && (
+                            <tr id={`sla-details-${job.id}`}>
+                              <td colSpan={8} style={{ padding: 0 }}>
+                                <SLAJobDetails jobId={job.id} jobDeadline={job.sla_deadline} />
+                              </td>
+                            </tr>
+                          )}
+                          </React.Fragment>
                         );
                       })}
                     </tbody>
@@ -3869,6 +3925,7 @@ const fetchCompletedCount = async () => {
                       <th style={styles.dashboardTableTh}>Customer & Description</th>
                       <th style={styles.dashboardTableTh}>Location</th>
                       <th style={styles.dashboardTableTh}>Priority</th>
+                      <th style={styles.dashboardTableTh}>SLA Status</th>
                       <th style={styles.dashboardTableTh}>Escalation Level</th>
                       <th style={{ ...styles.dashboardTableTh, minWidth: "480px" }}>Escalation Actions</th>
                     </tr>
@@ -3876,8 +3933,10 @@ const fetchCompletedCount = async () => {
                   <tbody>
                     {escalatedJobs.map((job) => {
                       const isCTO = String(job.status || job.job_status || "").toUpperCase() === "ESCALATED_TO_CTO";
+                      const slaSummary = getOverallSlaSummary(job.sla_deadline, job.status || job.job_status, slaClockNow);
                       return (
-                        <tr key={job.id} className="dashboard-table-row">
+                        <React.Fragment key={job.id}>
+                        <tr className="dashboard-table-row">
                           <td style={{ ...styles.dashboardTableTd, ...styles.jobIdCell }}>#{job.id}</td>
                           <td style={{ ...styles.dashboardTableTd, ...styles.customerCell }}>
                             <div>{job.customer_name}</div>
@@ -3890,6 +3949,28 @@ const fetchCompletedCount = async () => {
                             <span style={getPriorityStyle(job.priority || "")}>
                               {job.priority || "UNKNOWN"}
                             </span>
+                          </td>
+                          <td style={styles.dashboardTableTd}>
+                            <button
+                              type="button"
+                              aria-expanded={expandedSlaJobId === job.id}
+                              aria-controls={`sla-details-${job.id}`}
+                              onClick={() => setExpandedSlaJobId((current) => current === job.id ? null : job.id)}
+                              style={{
+                                padding: "5px 9px",
+                                borderRadius: 999,
+                                border: `1px solid ${slaSummary.border}`,
+                                background: slaSummary.background,
+                                color: slaSummary.color,
+                                fontSize: 11,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                                whiteSpace: "nowrap",
+                                boxShadow: expandedSlaJobId === job.id ? "0 0 0 2px rgba(22, 134, 78, 0.16)" : "none",
+                              }}
+                            >
+                              {slaSummary.label}
+                            </button>
                           </td>
                           <td style={styles.dashboardTableTd}>
                             <span style={{
@@ -4094,6 +4175,14 @@ const fetchCompletedCount = async () => {
                             </div>
                           </td>
                         </tr>
+                        {expandedSlaJobId === job.id && (
+                          <tr id={`sla-details-${job.id}`}>
+                            <td colSpan={7} style={{ padding: 0 }}>
+                              <SLAJobDetails jobId={job.id} jobDeadline={job.sla_deadline} />
+                            </td>
+                          </tr>
+                        )}
+                        </React.Fragment>
                       );
                     })}
                   </tbody>

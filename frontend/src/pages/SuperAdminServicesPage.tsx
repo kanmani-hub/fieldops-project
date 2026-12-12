@@ -1119,7 +1119,8 @@ function ServiceCatalogueAddWizard({ onClose, onSaved, configuredServices }: Ser
                   const saved = (savedIssuesByCategory[activeCategory.id] || [])
                     .some((item) => normalizeCatalogValue(item) === normalizeCatalogValue(issue));
                   const selectionState = selected ? (saved ? "saved" : "unsaved") : "unselected";
-                  const imagePath = getIssueCardImage(issue, activeCategory.id, selectedServiceType.id, activeCategory.issues.indexOf(issue));
+                  const issueIndex = activeCategory.issues.indexOf(issue);
+                  const imagePath = getIssueCardImage(issue, activeCategory.id, selectedServiceType.id, issueIndex);
                   return (
                     <button
                       key={issue}

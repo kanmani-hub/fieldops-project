@@ -14,6 +14,7 @@ from app.models import (
     JobAssignment,
     Technician,
 )
+from app.services.dispatch_scheduling import find_conflicting_appointment
 
 OFFER_ACCEPTANCE_WINDOW_SECONDS = 5 * 60
 
@@ -43,7 +44,8 @@ def accept_broadcast_offer(
 
     Lock order:
         1. Job
-        2. JobAssignment
+        2. Technician
+        3. JobAssignment
 
     The caller owns the transaction and must commit or rollback.
     """
@@ -110,11 +112,26 @@ def accept_broadcast_offer(
             Technician.technician_id == technician_id,
             Technician.tenant_id == technician_tenant_id,
         )
+        .with_for_update()
         .first()
     )
 
     if technician is None:
         raise AssignmentConflict("Technician not found in this organization")
+
+    # Recheck availability at the final acceptance boundary. The technician
+    # row lock serializes acceptances for different jobs assigned to this tech.
+    conflicting_job, conflicting_start = find_conflicting_appointment(
+        db,
+        technician_id,
+        job,
+        exclude_job_id=job_id,
+    )
+    if conflicting_job is not None:
+        raise AssignmentConflict(
+            "Technician already has an appointment within two hours "
+            f"(job #{conflicting_job.id} at {conflicting_start.isoformat()})"
+        )
 
     # Lock this technician's individual offer.
     offer = (

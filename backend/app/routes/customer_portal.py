@@ -50,6 +50,7 @@ from ..models import (
 )
 from ..models.customer_profile import CustomerProfileModel
 from app.services.dispatch_scheduling import DEFAULT_VISIT_TIME, DEFAULT_TIMEZONE
+from app.services.sla_policy import ensure_job_sla_deadline
 from ..models.technician_profile import TechnicianProfile
 from ..models.user import User
 from ..portal_schemas import (
@@ -466,6 +467,8 @@ async def get_customer_profile(
         city=profile.city,
         state=profile.state,
         pincode=profile.pincode,
+        latitude=profile.latitude,
+        longitude=profile.longitude,
         company_name=profile.company_name,
         profile_completed=profile.profile_completed,
         email=user.email if user else None,
@@ -508,6 +511,8 @@ async def create_customer_profile(
         city=data.city,
         state=data.state,
         pincode=data.pincode,
+        latitude=data.latitude,
+        longitude=data.longitude,
         company_name=data.company_name,
         profile_completed=True,
     )
@@ -543,6 +548,8 @@ async def create_customer_profile(
         city=profile.city,
         state=profile.state,
         pincode=profile.pincode,
+        latitude=profile.latitude,
+        longitude=profile.longitude,
         company_name=profile.company_name,
         profile_completed=profile.profile_completed,
         email=user.email if user else None,
@@ -772,8 +779,21 @@ async def list_service_requests(
 
     handler_started = perf_counter()
 
+    pending_offer_exists = (
+        db.query(JobAssignment.id)
+        .filter(
+            JobAssignment.job_id == ServiceRequest.linked_job_id,
+            JobAssignment.status == "PENDING",
+            JobAssignment.assigned_at.isnot(None),
+        )
+        .exists()
+    )
     query = (
-        db.query(ServiceRequest, Job.status.label("linked_job_status"))
+        db.query(
+            ServiceRequest,
+            Job.status.label("linked_job_status"),
+            pending_offer_exists.label("has_pending_offer"),
+        )
         .outerjoin(
             Job,
             (ServiceRequest.linked_job_id == Job.id)
@@ -805,7 +825,7 @@ async def list_service_requests(
     rows = query.order_by(ServiceRequest.created_at.desc()).all()
     query_elapsed_ms = (perf_counter() - query_started) * 1000
     requests = []
-    for service_request, linked_job_status in rows:
+    for service_request, linked_job_status, has_pending_offer in rows:
         sr_status_str = str(service_request.status or "").strip().upper()
         job_status_str = str(linked_job_status or "").strip().upper()
 
@@ -818,7 +838,11 @@ async def list_service_requests(
             service_request.status = "CANCELLED"
         elif sr_status_str == "FORCE_ASSIGNED":
             service_request.status = "FORCE_ASSIGNED"
-        elif job_status_str in {"ASSIGNED", "AWAITING_ACCEPTANCE", "QUEUED", "DISPATCHED", "PENDING"} or sr_status_str in {"ASSIGNED", "AWAITING_ACCEPTANCE", "QUEUED"}:
+        elif (
+            has_pending_offer
+            or job_status_str in {"ASSIGNED", "AWAITING_ACCEPTANCE"}
+            or sr_status_str == "ASSIGNED"
+        ):
             service_request.status = "AWAITING_ACCEPTANCE"
         elif job_status_str in ["COMPLETED", "CLOSED"] or sr_status_str in ["COMPLETED", "CLOSED"]:
             service_request.status = "COMPLETED"
@@ -965,6 +989,7 @@ async def create_service_request(
         "contact_number": data.contact_number,
         "customer_name": cust_name,
         "preferred_visit_date": str(data.preferred_visit_date) if data.preferred_visit_date else None,
+        "preferred_visit_time": str(getattr(data, "preferred_visit_time", None) or getattr(data, "preferred_service_time", None) or ""),
     }
 
     # Step 1: Run Intake Agent - packages and delivers data to planning
@@ -996,6 +1021,7 @@ async def create_service_request(
             "contact_number": data.contact_number,
             "customer_name": cust_name,
             "preferred_visit_date": str(data.preferred_visit_date) if data.preferred_visit_date else None,
+            "preferred_visit_time": workflow_input["preferred_visit_time"],
         }
 
     # Customer marketplace bookings must match an active provider catalogue
@@ -1020,6 +1046,8 @@ async def create_service_request(
     job_req["category"] = category_for_catalog
     job_req["issue"] = issue_for_catalog
     job_req["requires_catalog_offering"] = True
+    job_req["preferred_visit_date"] = str(data.preferred_visit_date) if data.preferred_visit_date else None
+    job_req["preferred_visit_time"] = workflow_input["preferred_visit_time"]
 
     # Step 2: Determine next real Job ID from DB
     from sqlalchemy import func, text
@@ -1039,6 +1067,87 @@ async def create_service_request(
     planning_res = planning_state.get("planning_response") or {}
     top_3 = planning_res.get("top_3") or []
     total_eligible = planning_res.get("total_eligible_technicians", len(top_3))
+
+    # If every qualified technician is inside the two-hour appointment buffer,
+    # ask the customer to choose another time before creating an unassigned job.
+    schedule_conflicts = [
+        item for item in (planning_res.get("excluded_candidates") or planning_state.get("excluded_candidates") or [])
+        if item.get("exclusion_reason") == "appointment_within_two_hour_buffer"
+    ]
+    if not top_3 and schedule_conflicts:
+        anchors = []
+        for item in schedule_conflicts:
+            try:
+                anchors.append(datetime.fromisoformat(item["booked_at"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        suggestions = []
+        if anchors:
+            try:
+                requested_date = data.preferred_visit_date or datetime.now(timezone.utc).date()
+                booking_timezone = anchors[0].tzinfo or timezone.utc
+                local_now = datetime.now(booking_timezone)
+                requested_time = (
+                    getattr(data, "preferred_visit_time", None)
+                    or getattr(data, "preferred_service_time", None)
+                )
+                if isinstance(requested_time, str):
+                    requested_time_obj = None
+                    for time_format in ("%I:%M %p", "%H:%M:%S", "%H:%M"):
+                        try:
+                            requested_time_obj = datetime.strptime(
+                                requested_time.strip(), time_format
+                            ).time()
+                            break
+                        except ValueError:
+                            continue
+                    requested_minutes = (
+                        requested_time_obj.hour * 60 + requested_time_obj.minute
+                        if requested_time_obj
+                        else 12 * 60
+                    )
+                else:
+                    requested_minutes = (
+                        getattr(requested_time, "hour", 12) * 60
+                        + getattr(requested_time, "minute", 0)
+                    )
+                available_slots = []
+
+                for hour in range(8, 20):
+                    for minute in (0, 30):
+                        if hour == 19 and minute == 30:
+                            continue
+                        candidate = datetime.combine(
+                            requested_date,
+                            datetime_time(hour, minute),
+                            tzinfo=booking_timezone,
+                        )
+                        if requested_date == local_now.date() and candidate < local_now + timedelta(hours=3):
+                            continue
+                        if all(
+                            abs((candidate - anchor).total_seconds()) > 2 * 60 * 60
+                            for anchor in anchors
+                        ):
+                            slot_minutes = hour * 60 + minute
+                            available_slots.append((
+                                abs(slot_minutes - requested_minutes),
+                                candidate.strftime("%I:%M %p"),
+                            ))
+
+                suggestions = [slot for _, slot in sorted(available_slots)[:6]]
+            except Exception:
+                logger.exception(
+                    "Unable to calculate alternate appointment times for job_id=%s",
+                    real_job_id,
+                )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "NO_TECHNICIAN_AVAILABLE_FOR_TIME",
+                "message": "All qualified technicians are booked around this time. Please choose another time slot.",
+                "suggested_times": suggestions,
+            },
+        )
 
     logger.info(
         "job_planning_completed job_id=%s eligible_technician_count=%s recommended_technicians=%s",
@@ -1080,50 +1189,58 @@ async def create_service_request(
             detail=CHENNAI_SERVICE_AREA_ERROR,
         )
 
-    if top_3:
-        selected_tenant_id = top_3[0]["organization_id"]
-    else:
-        # A provider without an eligible technician may still own the request
-        # for scheduler retry, but it must explicitly offer this exact active
-        # service type, category, and issue. Never fall back to an unrelated
-        # nearest organization.
-        organizations = (
-            db.query(Organization)
-            .join(
-                ServiceCatalogItem,
-                ServiceCatalogItem.tenant_id == Organization.id,
-            )
-            .filter(
-                Organization.site_latitude.isnot(None),
-                Organization.site_longitude.isnot(None),
-                Organization.deleted_at.is_(None),
-                Organization.status == "ACTIVE",
-                ServiceCatalogItem.is_active.is_(True),
-                func.lower(ServiceCatalogItem.service_type) == service_type_for_catalog.lower(),
-                func.lower(ServiceCatalogItem.category) == category_for_catalog.lower(),
-                func.lower(ServiceCatalogItem.issue) == issue_for_catalog.lower(),
-            )
-            .distinct()
-            .all()
+    # Keep job ownership attached to a provider that lists this exact active
+    # offering. Technician dispatch is a separate, cross-organization skill
+    # search, so the first ranked technician may belong to another provider.
+    organization_id_rows = (
+        db.query(Organization.id)
+        .join(
+            ServiceCatalogItem,
+            ServiceCatalogItem.tenant_id == Organization.id,
         )
-        if not organizations:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    "No active service provider currently offers the selected "
-                    "service, category, and issue. Please choose another service."
-                ),
-            )
-        nearest_organization = min(
-            organizations,
-            key=lambda organization: haversine_km(
-                customer_latitude,
-                customer_longitude,
-                organization.site_latitude,
-                organization.site_longitude,
+        .filter(
+            Organization.site_latitude.isnot(None),
+            Organization.site_longitude.isnot(None),
+            Organization.deleted_at.is_(None),
+            Organization.status == "ACTIVE",
+            ServiceCatalogItem.is_active.is_(True),
+            func.lower(ServiceCatalogItem.service_type) == service_type_for_catalog.lower(),
+            func.lower(ServiceCatalogItem.category) == category_for_catalog.lower(),
+            func.lower(ServiceCatalogItem.issue) == issue_for_catalog.lower(),
+        )
+        .distinct()
+        .all()
+    )
+    organization_ids = [organization_id for (organization_id,) in organization_id_rows]
+    organizations = (
+        db.query(Organization)
+        .filter(
+            Organization.id.in_(organization_ids),
+            Organization.status == "ACTIVE",
+            Organization.deleted_at.is_(None),
+        )
+        .all()
+        if organization_ids
+        else []
+    )
+    if not organizations:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "No active service provider currently offers the selected "
+                "service, category, and issue. Please choose another service."
             ),
         )
-        selected_tenant_id = nearest_organization.id
+    nearest_organization = min(
+        organizations,
+        key=lambda organization: haversine_km(
+            customer_latitude,
+            customer_longitude,
+            organization.site_latitude,
+            organization.site_longitude,
+        ),
+    )
+    selected_tenant_id = nearest_organization.id
 
     # ──────────────────────────────────────────────
     # Create Job
@@ -1212,7 +1329,7 @@ async def create_service_request(
     new_job = Job(
         id=real_job_id,
         tenant_id=selected_tenant_id,
-        customer_tenant_id=current_user.tenant_id,
+        customer_tenant_id=None,
         customer_name=cust_name,
         location=customer_address,
         site_latitude=customer_latitude,
@@ -1232,6 +1349,11 @@ async def create_service_request(
         ),
         preferred_service_time=parsed_visit_time,
         preferred_service_timezone=selected_timezone or DEFAULT_TIMEZONE,
+        dispatch_state=(
+            {"customer_selected_alternate_slot": True}
+            if data.customer_selected_alternate_slot
+            else None
+        ),
         required_skill=req_skill,
         status="CREATED",
         customer_id=str(
@@ -1240,6 +1362,7 @@ async def create_service_request(
         customer_email=cust_email,
         notification_event_version=1,
     )
+    ensure_job_sla_deadline(db, new_job)
 
     try:
         db.add(new_job)
@@ -1265,7 +1388,10 @@ async def create_service_request(
             images=data.images,
             location=customer_address,
             contact_number=data.contact_number,
-            status="AWAITING_ACCEPTANCE",
+            # Only show "Awaiting Acceptance" when Planning found a
+            # technician to offer the job to. An empty candidate list means
+            # the request is saved but still unassigned.
+            status="AWAITING_ACCEPTANCE" if top_3 else "PENDING",
             linked_job_id=new_job.id,
         )
         db.add(sr)
@@ -2802,7 +2928,7 @@ async def get_service_history(
             or job_status_str in ["REJECTED_BY_TECHNICIAN", "EXHAUSTED", "FAILED", "REJECTED", "TIMED_OUT"]
         ):
             sr.status = "CANCELLED"
-        elif job_status_str in ["ASSIGNED", "AWAITING_ACCEPTANCE", "QUEUED", "DISPATCHED", "PENDING"] or sr_status_str in ["ASSIGNED", "AWAITING_ACCEPTANCE", "QUEUED"]:
+        elif job_status_str in ["ASSIGNED", "AWAITING_ACCEPTANCE"] or sr_status_str in ["ASSIGNED", "AWAITING_ACCEPTANCE"]:
             sr.status = "AWAITING_ACCEPTANCE"
         elif job_status_str in ["COMPLETED", "CLOSED"] or sr_status_str in ["COMPLETED", "CLOSED"]:
             sr.status = "COMPLETED"

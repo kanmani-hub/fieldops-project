@@ -47,7 +47,7 @@ from fastapi import (
     status,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -198,8 +198,7 @@ class RegisterRequest(BaseModel):
     )
 
     last_name: str = Field(
-        ...,
-        min_length=1,
+        default="",
         max_length=100,
     )
 
@@ -212,10 +211,22 @@ class RegisterRequest(BaseModel):
     tenant_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
     # Optional address fields collected by the customer registration screen.
-    address: Optional[str] = Field(default=None, max_length=1000)
+    address: str = Field(..., min_length=3, max_length=1000)
     city: Optional[str] = Field(default=None, max_length=100)
     state: Optional[str] = Field(default=None, max_length=100)
     pincode: Optional[str] = Field(default=None, max_length=10)
+
+    # The customer's default service location is independent of any provider.
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+
+    @model_validator(mode="after")
+    def validate_customer_location(self):
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("Both location coordinates are required together.")
+        if self.latitude is None:
+            raise ValueError("Choose a service location before creating your account.")
+        return self
 
 
 class OrganizationOnboardRequest(BaseModel):
@@ -782,18 +793,19 @@ async def register(
     db.flush()
 
     # Save profile/address details as part of registration so they are not
-    # silently discarded. Coordinates are used for reverse-geocoding on the
-    # client; the current profile model stores the resolved address fields.
+    # saved independently from any service provider or organization.
     profile = CustomerProfileModel(
         id=str(uuid.uuid4()),
         user_id=user.id,
-        tenant_id=tenant_id,
+        tenant_id=None,
         full_name=f"{payload.first_name.strip()} {payload.last_name.strip()}".strip(),
         mobile_number=phone_number or "",
         address=payload.address.strip() if payload.address and payload.address.strip() else None,
         city=payload.city.strip() if payload.city and payload.city.strip() else None,
         state=payload.state.strip() if payload.state and payload.state.strip() else None,
         pincode=payload.pincode.strip() if payload.pincode and payload.pincode.strip() else None,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
         profile_completed=True,
     )
     db.add(profile)
@@ -803,7 +815,7 @@ async def register(
         db,
         "USER_REGISTERED",
         user.id,
-        tenant_id,
+        None,
         request,
         details={
             "role": role.value,
@@ -820,7 +832,7 @@ async def register(
         "User registered: email=%s role=%s tenant=%s",
         user.email,
         role.value,
-        tenant_id,
+        None,
     )
 
     return response

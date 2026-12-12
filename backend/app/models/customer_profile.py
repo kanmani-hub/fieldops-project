@@ -16,6 +16,7 @@ from sqlalchemy import (
     String,
     Text,
     ForeignKey,
+    Float,
     Index,
 )
 from sqlalchemy.sql import func
@@ -51,6 +52,8 @@ class CustomerProfileModel(Base):
     city = Column(String(100), nullable=True)
     state = Column(String(100), nullable=True)
     pincode = Column(String(10), nullable=True)
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
 
     # Optional company
     company_name = Column(String(200), nullable=True)

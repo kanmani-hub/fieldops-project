@@ -3,9 +3,6 @@ import {
   Award,
   Briefcase,
   CalendarDays,
-  Clock3,
-  FileText,
-  History,
   User,
   Save,
   AlertCircle,
@@ -21,14 +18,13 @@ import {
 } from "lucide-react";
 import {
   getTechnicianProfile,
-  getTechnicianJobHistory,
   getTechnicianDashboard,
   createTechnicianProfile,
   updateTechnicianProfile,
   reverseTechnicianLocation,
 } from "../../services/technicianPortalService";
 import useAuthStore from "../../store/authStore";
-import { SkillComboSelect } from "../../components/ui/SkillComboSelect";
+import TechnicianServiceCategoriesSelect from "../../components/technician/TechnicianServiceCategoriesSelect";
 import LocationPickerMap from "../../components/customer-tracking/LocationPickerMap";
 
 type TechnicianProfileForm = {
@@ -47,18 +43,7 @@ type TechnicianProfileForm = {
   profile_photo: string;
 };
 
-type ProfileHistoryJob = {
-  id: number;
-  status?: string | null;
-  service_type?: string | null;
-  location?: string | null;
-  site_address?: string | null;
-  customer_name?: string | null;
-  completed_at?: string | null;
-  rejected_at?: string | null;
-};
-
-type ProfileTab = "personal" | "skills" | "history" | "documents";
+type ProfileTab = "personal" | "skills";
 
 const emptyProfileForm: TechnicianProfileForm = {
   full_name: "",
@@ -83,8 +68,6 @@ const profileTabs: {
 }[] = [
   { id: "personal", label: "Personal Details", icon: User },
   { id: "skills", label: "Skills & Certifications", icon: Award },
-  { id: "history", label: "Job History", icon: Briefcase },
-  { id: "documents", label: "Documents", icon: FileText },
 ];
 
 const DetailField = ({
@@ -244,6 +227,8 @@ export default function TechnicianProfilePage({
   const [tempAddress, setTempAddress] = useState("");
 
   const [isEditing, setIsEditing] = useState(false);
+  const [editStep, setEditStep] = useState<1 | 2>(1);
+  const [profileServiceType, setProfileServiceType] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [form, setForm] = useState<TechnicianProfileForm>(emptyProfileForm);
@@ -252,9 +237,6 @@ export default function TechnicianProfilePage({
   const [age, setAge] = useState<number | null>(null);
   const [activeProfileTab, setActiveProfileTab] =
     useState<ProfileTab>("personal");
-  const [historyJobs, setHistoryJobs] = useState<ProfileHistoryJob[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyError, setHistoryError] = useState("");
   const [profileMetadata, setProfileMetadata] = useState<{
     id: string;
     createdAt: string;
@@ -276,23 +258,6 @@ export default function TechnicianProfilePage({
         setDashboardStats(null);
       });
   }, []);
-
-  useEffect(() => {
-    if (activeProfileTab !== "history" || historyJobs.length > 0) return;
-
-    setHistoryLoading(true);
-    setHistoryError("");
-    getTechnicianJobHistory()
-      .then((response) => {
-        setHistoryJobs(
-          Array.isArray(response.data) ? response.data : [],
-        );
-      })
-      .catch(() => {
-        setHistoryError("Unable to load job history. Please try again later.");
-      })
-      .finally(() => setHistoryLoading(false));
-  }, [activeProfileTab, historyJobs.length]);
 
   useEffect(() => {
     getTechnicianProfile()
@@ -564,20 +529,10 @@ export default function TechnicianProfilePage({
     const beginEditing = () => {
       setError("");
       setSuccess("");
+      setEditStep(1);
+      setProfileServiceType("");
       setIsEditing(true);
     };
-    const formatJobDate = (value?: string | null) => {
-      if (!value) return "Date unavailable";
-      const date = new Date(value);
-      return Number.isNaN(date.getTime())
-        ? "Date unavailable"
-        : date.toLocaleDateString(undefined, {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-          });
-    };
-
     return (
       <div style={{ height: "100%", overflowY: "auto", background: "#F3F8FC", padding: 22, boxSizing: "border-box", fontFamily: "'Inter', sans-serif" }}>
         <style>{`
@@ -690,7 +645,6 @@ export default function TechnicianProfilePage({
                       <h2 style={{ margin: 0, color: "#24425A", fontSize: 15, display: "flex", alignItems: "center", gap: 10 }}>
                         <User size={18} color="#078A8A" /> Personal Details
                       </h2>
-                      <button type="button" onClick={beginEditing} aria-label="Edit personal details" style={{ border: 0, padding: 4, background: "transparent", color: "#078A8A", cursor: "pointer", display: "flex" }}><Pencil size={16} /></button>
                     </div>
                     <div className="technician-profile-fields" style={{ padding: 18 }}>
                       <DetailField label="Full Name" value={form.full_name} />
@@ -707,7 +661,6 @@ export default function TechnicianProfilePage({
                       <h2 style={{ margin: 0, color: "#24425A", fontSize: 15, display: "flex", alignItems: "center", gap: 10 }}>
                         <MapPin size={18} color="#078A8A" /> Address &amp; Location
                       </h2>
-                      <button type="button" onClick={beginEditing} aria-label="Edit address and location" style={{ border: 0, padding: 4, background: "transparent", color: "#078A8A", cursor: "pointer", display: "flex" }}><Pencil size={16} /></button>
                     </div>
                     <div className="technician-profile-fields" style={{ padding: 18 }}>
                       <DetailField label="Street Address" value={form.address} />
@@ -722,7 +675,6 @@ export default function TechnicianProfilePage({
                       <h2 style={{ margin: 0, color: "#24425A", fontSize: 15, display: "flex", alignItems: "center", gap: 10 }}>
                         <Briefcase size={18} color="#078A8A" /> Employment Details
                       </h2>
-                      <button type="button" onClick={beginEditing} aria-label="Edit employment details" style={{ border: 0, padding: 4, background: "transparent", color: "#078A8A", cursor: "pointer", display: "flex" }}><Pencil size={16} /></button>
                     </div>
                     <div className="technician-profile-fields" style={{ padding: 18 }}>
                       <DetailField label="Service Skills" value={skills.join(", ")} />
@@ -732,19 +684,6 @@ export default function TechnicianProfilePage({
                     </div>
                   </section>
 
-                  <section style={{ border: "1px solid #E5EDF3", borderRadius: 10, overflow: "hidden" }}>
-                    <div style={{ padding: "14px 16px", borderBottom: "1px solid #E8EEF3", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                      <h2 style={{ margin: 0, color: "#24425A", fontSize: 15, display: "flex", alignItems: "center", gap: 10 }}>
-                        <Phone size={18} color="#078A8A" /> Emergency Contact
-                      </h2>
-                      <button type="button" onClick={beginEditing} aria-label="Edit emergency contact" style={{ border: 0, padding: 4, background: "transparent", color: "#078A8A", cursor: "pointer", display: "flex" }}><Pencil size={16} /></button>
-                    </div>
-                    <div className="technician-profile-fields" style={{ padding: 18 }}>
-                      <DetailField label="Contact Name" value="" />
-                      <DetailField label="Contact Number" value={form.emergency_contact} />
-                      <DetailField label="Relationship" value="" />
-                    </div>
-                  </section>
                 </>
               )}
 
@@ -783,47 +722,6 @@ export default function TechnicianProfilePage({
                 </section>
               )}
 
-              {activeProfileTab === "history" && (
-                <section style={{ border: "1px solid #E5EDF3", borderRadius: 10, overflow: "hidden" }}>
-                  <h2 style={{ margin: 0, padding: "14px 16px", borderBottom: "1px solid #E8EEF3", color: "#24425A", fontSize: 15, display: "flex", alignItems: "center", gap: 10 }}>
-                    <History size={18} color="#078A8A" /> Job History
-                  </h2>
-                  {historyLoading ? (
-                    <p role="status" style={{ margin: 0, padding: 24, color: "#71819A", fontSize: 13 }}>Loading job history...</p>
-                  ) : historyError ? (
-                    <p role="alert" style={{ margin: 0, padding: 24, color: "#B42318", fontSize: 13 }}>{historyError}</p>
-                  ) : historyJobs.length === 0 ? (
-                    <p style={{ margin: 0, padding: 24, color: "#71819A", fontSize: 13 }}>No job history is available yet.</p>
-                  ) : (
-                    <div style={{ display: "grid" }}>
-                      {historyJobs.map((job) => (
-                        <article key={job.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16, padding: "15px 18px", borderBottom: "1px solid #EEF2F6" }}>
-                          <div style={{ minWidth: 0 }}>
-                            <strong style={{ display: "block", color: "#243B53", fontSize: 14 }}>#{job.id} — {job.service_type || "Service job"}</strong>
-                            <span style={{ display: "block", color: "#71819A", fontSize: 12, marginTop: 5, overflowWrap: "anywhere" }}>{job.location || job.site_address || job.customer_name || "Location not provided"}</span>
-                          </div>
-                          <div style={{ flexShrink: 0, textAlign: "right" }}>
-                            <span style={{ display: "block", color: "#52627E", fontSize: 12 }}>
-                              {String(job.status || "Completed").replace(/_/g, " ")}
-                            </span>                           
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "#71819A", fontSize: 11, marginTop: 5 }}>
-                              <Clock3 size={12} /> {formatJobDate(job.rejected_at || job.completed_at)}
-                            </span>
-                          </div>
-                        </article>
-                      ))}
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {activeProfileTab === "documents" && (
-                <section style={{ border: "1px solid #E5EDF3", borderRadius: 10, padding: 34, textAlign: "center", color: "#71819A" }}>
-                  <FileText size={30} color="#078A8A" style={{ marginBottom: 10 }} />
-                  <h2 style={{ margin: "0 0 7px", color: "#24425A", fontSize: 16 }}>Documents</h2>
-                  <p style={{ margin: 0, fontSize: 13 }}>No documents have been added to your profile yet.</p>
-                </section>
-              )}
             </div>
           </section>
         </div>
@@ -855,7 +753,13 @@ export default function TechnicianProfilePage({
           </div>
         )}
 
+        <div style={{ margin: "0 0 16px", color: "#52627E", fontSize: 13, fontWeight: 700 }}>
+          Step {editStep} of 2: {editStep === 1 ? "Personal Details & Address" : "Professional Information"}
+        </div>
+
         <div style={s.grid}>
+          {editStep === 1 && (
+            <>
           <div style={s.fullWidth}>
             <label style={s.label}>Full Name *</label>
             <input
@@ -1048,26 +952,20 @@ export default function TechnicianProfilePage({
               maxLength={6}
             />
           </div>
-          <div>
-            <label style={s.label}>Emergency Contact</label>
-            <input
-              style={s.input}
-              value={form.emergency_contact}
-              onChange={(e) => upd("emergency_contact", e.target.value)}
-              maxLength={10}
-            />
-          </div>
-
+            </>
+          )}
+          {editStep === 2 && (
+            <>
           <div style={{ ...s.fullWidth, ...{ marginTop: "4px" } }}>
             <div style={s.section}>Professional Info</div>
           </div>
           <div style={s.fullWidth}>
-            <label style={s.label}>Skills (comma-separated)</label>
-            <SkillComboSelect
+            <label style={s.label}>Service Categories</label>
+            <TechnicianServiceCategoriesSelect
               value={form.skills}
               onChange={(val) => upd("skills", val)}
-              placeholder="e.g. Electrical, Plumbing, HVAC"
-              inputStyle={s.input}
+              selectedServiceType={profileServiceType}
+              onServiceTypeChange={setProfileServiceType}
             />
           </div>
           <div>
@@ -1088,6 +986,8 @@ export default function TechnicianProfilePage({
               placeholder="e.g. EPA 608, OSHA 30"
             />
           </div>
+            </>
+          )}
         </div>
 
         <div
@@ -1095,30 +995,61 @@ export default function TechnicianProfilePage({
             marginTop: "24px",
             display: "flex",
             justifyContent: "space-between",
+            gap: 12,
           }}
         >
-          {!isNew && (
+          {(!isNew || editStep === 2) && (
             <button
               type="button"
               style={{ ...s.btn, background: "#EEF4F1", color: "#52627E" }}
               onClick={() => {
-                setForm(savedForm);
-                setError("");
-                setSuccess("");
-                setIsEditing(false);
+                if (editStep === 2) {
+                  setError("");
+                  setEditStep(1);
+                } else {
+                  setForm(savedForm);
+                  setError("");
+                  setSuccess("");
+                  setIsEditing(false);
+                }
               }}
             >
-              Cancel
+              {editStep === 2 ? "Back" : "Cancel"}
             </button>
           )}
-          <button
-            style={{ ...s.btn, ...s.btnPrimary, opacity: saving ? 0.7 : 1 }}
-            onClick={handleSave}
-            disabled={saving}
-          >
-            <Save size={16} />{" "}
-            {saving ? "Saving..." : isNew ? "Complete Profile" : "Save Changes"}
-          </button>
+          {editStep === 1 ? (
+            <button
+              type="button"
+              style={{ ...s.btn, ...s.btnPrimary, marginLeft: "auto" }}
+              onClick={() => {
+                setError("");
+                if (!form.full_name.trim()) {
+                  setError("Full name is required");
+                  return;
+                }
+                if (form.mobile_number.replace(/\D/g, "").length < 10) {
+                  setError("Enter a valid 10-digit mobile number");
+                  return;
+                }
+                if (age !== null && age < 18) {
+                  setError("Technician must be at least 18 years old");
+                  return;
+                }
+                setEditStep(2);
+              }}
+            >
+              Next
+            </button>
+          ) : (
+            <button
+              style={{ ...s.btn, ...s.btnPrimary, opacity: saving ? 0.7 : 1 }}
+              onClick={handleSave}
+              disabled={saving}
+            >
+              <Save size={16} />{" "}
+              {saving ? "Saving..." : isNew ? "Complete Profile" : "Save Changes"}
+            </button>
+          )}
         </div>
       </div>
 
