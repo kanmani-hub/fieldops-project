@@ -19,6 +19,8 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    Index,
+    text,
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -32,12 +34,8 @@ class User(Base):
 
     Customer users may exist independently without an organization
     (tenant_id=None). Technician, dispatcher, and other organization
-    users must be assigned a valid tenant by the application. Super
-    Admins use the system tenant '__platform__'.
-    """
-
+    users must be assigned a valid tenant by the application. Super"""
     __tablename__ = "users"
-
     id = Column(
         String(36),
         primary_key=True,
@@ -228,6 +226,13 @@ class User(Base):
             "idx_users_tenant_role",
             "tenant_id",
             "role",
+        ),
+        Index(
+            "uq_users_global_customer_email",
+            "email",
+            unique=True,
+            postgresql_where=text("tenant_id IS NULL AND role = 'customer'"),
+            sqlite_where=text("tenant_id IS NULL AND role = 'customer'"),
         ),
         Index(
             "idx_users_active",

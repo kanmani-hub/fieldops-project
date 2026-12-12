@@ -293,11 +293,15 @@ accepted rejected timeout
         """Return JSON-safe orchestration state for durable recovery."""
         keys = (
             "job_id", "dispatch_attempt_id", "all_candidates", "candidates",
+            "dispatch_mode", "broadcast_batch_id", "broadcast_started_at",
+            "broadcast_candidate_ids", "current_batch_technicians",
+            "failed_offer_attempts", "workload_skipped_count",
             "batch_number", "current_index", "current_technician_id",
             "attempted_technician_ids", "rejected_technician_ids", "event",
             "next_action", "assigned_technician_id", "planning_required",
             "replanning_required", "batch_exhausted", "offer_status",
             "offers_broadcast",
+            "customer_selected_alternate_slot",
             "last_offer_outcome", "pending_retry", "dispatch_exhausted", "error",
         )
         payload = {key: state[key] for key in keys if key in state}

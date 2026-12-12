@@ -122,7 +122,7 @@ export function HeadAgentTracking() {
   return <View style={s.root}>
     <View style={s.hero}>
       <View style={s.heroIcon}><Workflow size={21} color="#fff"/></View>
-      <View style={s.heroCopy}><Text style={s.eyebrow}>LIVE OPERATIONS</Text><Text style={[s.title, s.heroTitle]}>Agent Tracking</Text><Text style={[s.sub, s.heroSub]}>Follow agent workflows across the platform.</Text></View>
+      <View style={s.heroCopy}><Text style={s.eyebrow}>LIVE OPERATIONS</Text><Text style={[s.title, s.heroTitle]}>Agent Tracking</Text><Text style={[s.sub, { color: "#D5E6DD" }]}>Follow agent workflows across the platform.</Text></View>
       <Pressable onPress={() => void load(true)} accessibilityLabel="Refresh agent tracking" style={s.refresh}><RefreshCw size={17} color="#087A4E"/><View style={[s.refreshDot, refreshing && s.refreshDotActive]}/></Pressable>
     </View>
     <View style={s.metrics}>

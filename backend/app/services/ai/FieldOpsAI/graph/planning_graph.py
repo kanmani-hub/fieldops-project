@@ -19,23 +19,34 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional, Tuple
 
 from langgraph.graph import StateGraph, START, END
 
 from app.database import SessionLocal
-from app.services.dispatch_eligibility import LOCATION_MAX_AGE_SECONDS
-from app.models import Organization, Technician, ServiceCatalogItem
+from app.services.dispatch_eligibility import (
+    LOCATION_MAX_AGE_SECONDS,
+    MAX_TECHNICIAN_WORKLOAD,
+)
+from app.models import Organization, Technician, Job
 from app.services.ola_map_client import haversine_distance
 from app.redis_client import get_redis_client
 from app.services.dispatch_eligibility import evaluate_technician_dispatch_eligibility
 from app.services.planning_output_log import write_planning_output
 from app.services.ai.FieldOpsAI.graph.state import PlanningGraphState
+from app.services.dispatch_scheduling import appointment_start
 
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CUSTOMER_COORDINATES = (13.0827, 80.2707)
+TECHNICIAN_SLOT_BUFFER = timedelta(hours=2)
+
+
+def _requested_start(job_req: Dict[str, Any]) -> datetime | None:
+    return appointment_start(job_req)
 
 
 # ---------------------------------------------------------
@@ -305,8 +316,11 @@ def find_nearest_organizations_node(
     try:
         from collections import defaultdict
 
-        # Fetch all candidate technicians across active organizations in a single query
-        all_candidate_techs = (
+        # Marketplace planning can search providers before a provider is
+        # selected. Once a job exists, dispatch planning must stay within the
+        # provider tenant that owns that job.
+        required_tenant_id = job_req.get("tenant_id")
+        technician_query = (
             db.query(Technician)
             .join(Organization, Organization.id == Technician.tenant_id)
             .filter(
@@ -316,68 +330,17 @@ def find_nearest_organizations_node(
                 Organization.status == "ACTIVE",
                 Technician.technician_skill.isnot(None),
             )
-            .all()
         )
+        if required_tenant_id is not None:
+            technician_query = technician_query.filter(
+                Technician.tenant_id == str(required_tenant_id)
+            )
+        all_candidate_techs = technician_query.all()
 
-        # Customer marketplace bookings must only be planned against providers
-        # that have explicitly enabled the exact service in their own catalogue.
-        # Other job-creation flows retain the existing skill/location behavior.
-        requires_catalog_offering = bool(
-            job_req.get("requires_catalog_offering", False)
-        )
-        if requires_catalog_offering:
-            service_name = str(service or "").strip()
-            category_name = str(category or "").strip()
-            issue_name = str(issue or "").strip()
-
-            if not (service_name and category_name and issue_name):
-                logger.warning(
-                    "PLANNING CATALOG FILTER SKIPPED | job_id=%s | reason=missing_taxonomy_fields",
-                    state.get("job_id"),
-                )
-                all_candidate_techs = []
-            else:
-                candidate_tenant_ids = list({
-                    str(technician.tenant_id)
-                    for technician in all_candidate_techs
-                    if technician.tenant_id is not None
-                })
-
-                catalog_items = (
-                    db.query(ServiceCatalogItem)
-                    .filter(
-                        ServiceCatalogItem.tenant_id.in_(candidate_tenant_ids),
-                        ServiceCatalogItem.is_active.is_(True),
-                    )
-                    .all()
-                    if candidate_tenant_ids
-                    else []
-                )
-
-                offering_tenant_ids = {
-                    str(item.tenant_id)
-                    for item in catalog_items
-                    if item.tenant_id is not None
-                    and normalize_skill(item.service_type) == normalize_skill(service_name)
-                    and normalize_skill(item.category) == normalize_skill(category_name)
-                    and normalize_skill(item.issue) == normalize_skill(issue_name)
-                }
-
-                all_candidate_techs = [
-                    technician
-                    for technician in all_candidate_techs
-                    if str(technician.tenant_id) in offering_tenant_ids
-                ]
-
-                logger.info(
-                    "PLANNING SERVICE CATALOG FILTER | job_id=%s | service=%s | category=%s | issue=%s | offering_organizations=%s | eligible_technicians=%s",
-                    state.get("job_id"),
-                    service_name,
-                    category_name,
-                    issue_name,
-                    len(offering_tenant_ids),
-                    len(all_candidate_techs),
-                )
+        # The customer's selected offering is validated when the request is
+        # created. Dispatch can then search skilled technicians across active
+        # provider organizations, including providers with a matching trade
+        # who do not duplicate the exact catalog issue entry.
 
         techs_by_org = defaultdict(list)
         for t in all_candidate_techs:
@@ -518,7 +481,7 @@ def find_and_rank_technicians_node(
 
     Eligibility:
     - Required skill must match.
-    - Workload is retained as context; final dispatch checks current capacity.
+    - Workload must be below the configured maximum.
     - AVAILABLE, BUSY, and OFFLINE technicians are all considered.
     - Online status, heartbeat age, and last-seen do not block planning.
     - Previously attempted technician IDs are excluded.
@@ -562,6 +525,10 @@ def find_and_rank_technicians_node(
 
     try:
         all_ranked: List[Dict[str, Any]] = []
+        requested_start = _requested_start(job_req)
+        availability_anchors: list[datetime] = []
+        skill_eligible_count = 0
+        appointment_blocked_count = 0
 
         logger.info(
             "PLANNING FILTERS | job_id=%s | skill=%s | "
@@ -579,7 +546,8 @@ def find_and_rank_technicians_node(
             org_name = org["name"]
             org_distance = float(org["distance_km"])
 
-            # Fetch technicians without a status or workload filter.
+            # Fetch technicians without a presence filter. Capacity is checked
+            # below so a full technician never enters the dispatch candidate pool.
             technicians = (
                 db.query(Technician)
                 .filter(Technician.tenant_id == org_id)
@@ -626,6 +594,45 @@ def find_and_rank_technicians_node(
                     })
                     continue
 
+                skill_eligible_count += 1
+
+                # Time is independent of workload: even a technician over
+                # the standard cap must not receive an offer inside this block.
+                existing_appointments = (
+                    db.query(Job)
+                    .filter(
+                        Job.assigned_technician_id == technician_id,
+                        Job.status.notin_(["COMPLETED", "CLOSED", "CANCELLED", "CANCELED", "REJECTED"]),
+                    )
+                    .all()
+                )
+                booked_starts = [
+                    _requested_start({
+                        "preferred_visit_date": appointment.preferred_service_date,
+                        "preferred_visit_time": appointment.preferred_service_time,
+                        "preferred_service_timezone": appointment.preferred_service_timezone,
+                    })
+                    for appointment in existing_appointments
+                ]
+                booked_starts = [start for start in booked_starts if start is not None]
+                if requested_start is not None:
+                    conflicting_start = next(
+                        (start for start in booked_starts
+                         if abs((requested_start - start).total_seconds()) <= TECHNICIAN_SLOT_BUFFER.total_seconds()),
+                        None,
+                    )
+                    if conflicting_start is not None:
+                        appointment_blocked_count += 1
+                        excluded_reasons.append({
+                            "technician_id": technician_id,
+                            "organization_id": str(tech.tenant_id),
+                            "eligible": False,
+                            "exclusion_reason": "appointment_within_two_hour_buffer",
+                            "booked_at": conflicting_start.isoformat(),
+                        })
+                        availability_anchors.append(conflicting_start)
+                        continue
+
                 # Preserve workload as ranking context. The dispatch acceptance
                 # path re-checks capacity atomically before creating an assignment.
                 try:
@@ -652,6 +659,20 @@ def find_and_rank_technicians_node(
                         "workload": workload,
                     })
                     continue
+
+                if workload >= MAX_TECHNICIAN_WORKLOAD:
+                    excluded_reasons.append({
+                        "technician_id": technician_id,
+                        "organization_id": str(tech.tenant_id),
+                        "eligible": False,
+                        "exclusion_reason": "maximum_workload_reached",
+                        "workload": workload,
+                        "workload_limit": MAX_TECHNICIAN_WORKLOAD,
+                    })
+                    continue
+
+                # Do not offer a technician whose existing appointment is
+                # within two hours of the requested start (inclusive).
 
                 # Resolve a usable location without using the helper's
                 # eligible/online/heartbeat result as a rejection decision.
@@ -798,6 +819,9 @@ def find_and_rank_technicians_node(
             "all_ranked_technicians": all_ranked,
             "total_eligible_technicians": len(all_ranked),
             "excluded_candidates": excluded_reasons,
+            "availability_anchors": [anchor.isoformat() for anchor in availability_anchors],
+            "skill_eligible_count": skill_eligible_count,
+            "appointment_blocked_count": appointment_blocked_count,
         }
 
     finally:
@@ -885,6 +909,9 @@ def build_planning_response_node(
         "all_ranked_technicians": all_ranked,
         "all_candidates": all_ranked,
         "excluded_candidates": excluded_candidates,
+        "availability_anchors": state.get("availability_anchors") or [],
+        "skill_eligible_count": int(state.get("skill_eligible_count") or 0),
+        "appointment_blocked_count": int(state.get("appointment_blocked_count") or 0),
         "total_eligible_technicians": total_count,
         "planning_response": response,
     }

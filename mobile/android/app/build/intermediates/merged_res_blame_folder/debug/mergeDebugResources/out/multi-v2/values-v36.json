@@ -1,0 +1,20 @@
+{
+    "logs": [
+        {
+            "outputFile": "com.fieldops.mobile.app-mergeDebugResources-88:/values-v36/values-v36.xml",
+            "map": [
+                {
+                    "source": "C:\\Users\\Admin\\.gradle\\caches\\9.3.1\\transforms\\64ad826240de1c75748b5d78a2873f3e\\workspace\\transformed\\composeunstyled-primitives-debug\\res\\values-v36\\values-v36.xml",
+                    "from": {
+                        "startLines": "2,6",
+                        "startColumns": "4,4",
+                        "startOffsets": "55,199",
+                        "endLines": "5,8",
+                        "endColumns": "12,12",
+                        "endOffsets": "194,334"
+                    }
+                }
+            ]
+        }
+    ]
+}

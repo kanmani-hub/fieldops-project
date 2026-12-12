@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.main import app
-from app.models import Job, Technician, AuditEvent, InAppNotification
+from app.models import Job, Technician, AuditEvent, InAppNotification, JobAssignment
 from app.database import Base, get_db
 from app.redis_client import get_redis_client
 from app.auth.dependencies import (
@@ -25,6 +25,10 @@ from app.auth.rbac import UserRole
 from app.routes import technician_portal
 from app.services.ai.FieldOpsAI.agents.dispatcher_agent import dispatcher_runtime
 from app.services import socket_manager
+from app.services.atomic_assignment_service import (
+    AssignmentConflict,
+    accept_broadcast_offer,
+)
 
 
 # ============================================================
@@ -444,6 +448,66 @@ def test_dispatch_offer_is_persisted_visible_in_portal_and_accepted_atomically(
     db.refresh(job)
     assert job.assigned_technician_id == tech.technician_id
     assert job.status == "ACCEPTED"
+
+
+def test_acceptance_rejects_same_local_slot_even_for_legacy_utc_timezone(setup_db):
+    db = setup_db
+    tech = create_technician(db, tech_id="tech-same-slot")
+    scheduled_date = date(2026, 11, 25)
+
+    existing_job = Job(
+        customer_name="Existing customer",
+        location="Chennai",
+        issue_description="Existing electrical work",
+        priority="MEDIUM",
+        service_type="Electrical",
+        contact_number="0000000000",
+        preferred_service_date=scheduled_date,
+        preferred_service_time=time(14, 30),
+        # Legacy rows used UTC even though the form stored Chennai wall time.
+        preferred_service_timezone="UTC",
+        status="ACCEPTED",
+        assigned_technician_id=tech.technician_id,
+        tenant_id="tenant-1",
+    )
+    incoming_job = Job(
+        customer_name="Incoming customer",
+        location="Chennai",
+        issue_description="New electrical work",
+        priority="MEDIUM",
+        service_type="Electrical",
+        contact_number="0000000000",
+        preferred_service_date=scheduled_date,
+        preferred_service_time=time(14, 30),
+        preferred_service_timezone="Asia/Kolkata",
+        status="OFFERED",
+        tenant_id="tenant-1",
+    )
+    db.add_all([existing_job, incoming_job])
+    db.commit()
+    db.refresh(incoming_job)
+
+    db.add(JobAssignment(
+        job_id=incoming_job.id,
+        tenant_id="tenant-1",
+        technician_id=tech.technician_id,
+        rank=1,
+        status="PENDING",
+        assigned_at=datetime.now(timezone.utc),
+        is_current=True,
+    ))
+    db.commit()
+
+    with pytest.raises(AssignmentConflict, match="within two hours"):
+        accept_broadcast_offer(
+            db,
+            job_id=incoming_job.id,
+            technician_tenant_id="tenant-1",
+            technician_id=tech.technician_id,
+        )
+
+    db.refresh(incoming_job)
+    assert incoming_job.assigned_technician_id is None
 
 
 # ============================================================

@@ -18,6 +18,7 @@ from .. import models, schemas, utils
 from ..auth.dependencies import get_current_user_or_tenant, AuthenticatedUser
 from ..redis_client import get_redis_client
 from ..services.timer_service import TimerService
+from ..services.sla_policy import ensure_job_sla_deadline
 from ..services.ai.FieldOpsAI.schemas.agent_messages import (
     AgentAddress,
     MessageEnvelope,
@@ -363,6 +364,7 @@ def assign_job(
 
         job.assigned_technician_id = technician.technician_id
         job.status = "ASSIGNED"
+        ensure_job_sla_deadline(db, job)
 
         # Find customer ServiceRequest
         service_request = db.query(
@@ -817,6 +819,7 @@ def assign_jobs_bulk(
             )
 
             job.status = "ASSIGNED"
+            ensure_job_sla_deadline(db, job)
 
             # --------------------------------------------------------
             # Find Customer ServiceRequest

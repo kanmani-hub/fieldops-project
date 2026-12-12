@@ -11,7 +11,7 @@ from ..context import correlation_id_ctx
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from ..models import Job, Technician, AuditEvent, ServiceRequest
+from ..models import Job, Technician, AuditEvent, ServiceRequest, JobAssignment
 from ..models.job_closure import JobClosure
 from ..models.customer_signature import CustomerSignature
 from ..repositories.completion_document_repository import (
@@ -78,10 +78,9 @@ def close_job(
     """
     Atomically complete a job for the authenticated technician.
 
-    The service is intentionally tenant-aware so it cannot be reused in a
-    way that bypasses tenant isolation. Completion must also pass through the
-    existing JobStatusMachine so lifecycle prerequisites and transition rules
-    remain authoritative.
+    Technician authorization is tenant-aware through the persisted assignment;
+    closure records remain owned by the job's provider organization. Completion
+    still passes through JobStatusMachine for lifecycle validation.
     """
     role_str = (user_role or "").strip().lower()
 
@@ -94,14 +93,10 @@ def close_job(
     tenant_id = str(tenant_id)
     technician_identifier = str(technician_identifier)
 
-    # Keep the lookup tenant-scoped from the start. A job from another tenant
-    # must be indistinguishable from an unknown job to this service.
+    technician_tenant_id = tenant_id
     job = (
         db.query(Job)
-        .filter(
-            Job.id == job_id,
-            Job.tenant_id == tenant_id,
-        )
+        .filter(Job.id == job_id)
         .with_for_update()
         .first()
     )
@@ -118,13 +113,12 @@ def close_job(
             detail="Job is not assigned to any technician",
         )
 
-    # Resolve only against the assigned technician inside the same tenant.
-    # Name/phone matching is deliberately not allowed for an authoritative
-    # technician completion path.
+    # Resolve the technician inside their own tenant. For marketplace jobs,
+    # the job owner and assigned technician may be different organizations.
     tech = (
         db.query(Technician)
         .filter(
-            Technician.tenant_id == tenant_id,
+            Technician.tenant_id == technician_tenant_id,
             Technician.technician_id == job.assigned_technician_id,
         )
         .first()
@@ -146,6 +140,27 @@ def close_job(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Job is not assigned to this technician",
         )
+
+    assignment = (
+        db.query(JobAssignment.id)
+        .filter(
+            JobAssignment.job_id == job.id,
+            JobAssignment.tenant_id == technician_tenant_id,
+            JobAssignment.technician_id == tech.technician_id,
+            JobAssignment.status.in_(["ACCEPTED", "ASSIGNED", "FORCE_ASSIGNED"]),
+            JobAssignment.assigned_at.isnot(None),
+        )
+        .first()
+    )
+    if not assignment and str(job.tenant_id) != technician_tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Job is not assigned to this technician",
+        )
+
+    # Closure, billing, and completion documents belong to the job-owning
+    # organization even when another organization's technician did the work.
+    tenant_id = str(job.tenant_id or technician_tenant_id)
 
     current_status = (job.status or "").upper().strip()
 

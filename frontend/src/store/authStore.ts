@@ -23,7 +23,7 @@ export interface AuthUser {
     | "dispatcher"
     | "technician"
     | "customer";
-  tenant_id: string;
+  tenant_id: string | null;
   organization_name: string | null;
 }
 
@@ -82,7 +82,7 @@ interface RegisterData {
   first_name: string;
   last_name: string;
   role?: string;
-  tenant_id: string;
+  tenant_id: string | null;
 }
 
 const useAuthStore = create<AuthState>(
@@ -148,7 +148,7 @@ const useAuthStore = create<AuthState>(
 
         localStorage.setItem(
           "tenant_id",
-          user.tenant_id
+          user.tenant_id || ""
         );
 
         localStorage.setItem(
@@ -223,7 +223,7 @@ const useAuthStore = create<AuthState>(
 
       localStorage.setItem(
         "tenant_id",
-        user.tenant_id
+        user.tenant_id || ""
       );
 
       localStorage.setItem(
@@ -305,7 +305,7 @@ const useAuthStore = create<AuthState>(
 
         localStorage.setItem(
           "tenant_id",
-          user.tenant_id
+          user.tenant_id || ""
         );
 
         localStorage.setItem(
@@ -395,7 +395,7 @@ const useAuthStore = create<AuthState>(
 
         localStorage.setItem(
           "tenant_id",
-          user.tenant_id
+          user.tenant_id || ""
         );
 
         localStorage.setItem(
@@ -546,7 +546,7 @@ const useAuthStore = create<AuthState>(
 
           localStorage.setItem(
             "tenant_id",
-            user.tenant_id
+            user.tenant_id || ""
           );
         }
 

@@ -6,3 +6,4 @@ web-build/
 .env.*
 !.env.example
 *.tsbuildinfo
+/ios/

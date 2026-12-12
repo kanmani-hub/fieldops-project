@@ -1,0 +1,843 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="com.fieldops.mobile"
+4    android:versionCode="1"
+5    android:versionName="1.0.0" >
+6
+7    <uses-sdk
+8        android:minSdkVersion="24"
+9        android:targetSdkVersion="36" />
+10
+11    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+11-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:11:3-75
+11-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:11:20-73
+12    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+12-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:2:3-82
+12-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:2:20-80
+13    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+13-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:3:3-78
+13-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:3:20-76
+14    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+14-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:4:3-76
+14-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:4:20-74
+15    <uses-permission android:name="android.permission.CAMERA" />
+15-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:5:3-62
+15-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:5:20-60
+16    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+16-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:6:3-74
+16-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:6:20-72
+17    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+17-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:7:3-83
+17-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:7:20-81
+18    <uses-permission android:name="android.permission.INTERNET" />
+18-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:8:3-64
+18-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:8:20-62
+19    <uses-permission
+19-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:9:3-142
+20        android:name="android.permission.READ_EXTERNAL_STORAGE"
+20-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:9:20-75
+21        android:maxSdkVersion="32" />
+21-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:9:76-102
+22    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+22-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:10:3-68
+22-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:10:20-66
+23    <uses-permission android:name="android.permission.VIBRATE" />
+23-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:12:3-63
+23-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:12:20-61
+24    <uses-permission
+24-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:13:3-143
+25        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+25-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:13:20-76
+26        android:maxSdkVersion="32" />
+26-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:13:77-103
+27
+28    <queries>
+28-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:14:3-20:13
+29        <intent>
+29-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:15:5-19:14
+30            <action android:name="android.intent.action.VIEW" />
+30-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:16:7-58
+30-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:16:15-56
+31
+32            <category android:name="android.intent.category.BROWSABLE" />
+32-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:17:7-67
+32-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:17:17-65
+33
+34            <data android:scheme="https" />
+34-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:7-37
+34-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:13-35
+35        </intent>
+36        <intent>
+36-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:8:9-10:18
+37            <action android:name="org.chromium.intent.action.PAY" />
+37-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:9:13-69
+37-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:9:21-66
+38        </intent>
+39        <intent>
+39-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:11:9-13:18
+40            <action android:name="org.chromium.intent.action.IS_READY_TO_PAY" />
+40-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:12:13-81
+40-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:12:21-78
+41        </intent>
+42        <intent>
+42-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:14:9-16:18
+43            <action android:name="org.chromium.intent.action.UPDATE_PAYMENT_DETAILS" />
+43-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:15:13-88
+43-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:15:21-85
+44        </intent>
+45
+46        <package android:name="host.exp.exponent" /> <!-- Query open documents -->
+46-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:10:9-53
+46-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:10:18-50
+47        <intent>
+47-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:19:9-21:18
+48            <action android:name="android.intent.action.OPEN_DOCUMENT_TREE" />
+48-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:20:13-79
+48-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:20:21-76
+49        </intent>
+50        <intent>
+50-->[androidx.camera:camera-extensions:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fd6180f6541de62ebba133ef304f11cb\workspace\transformed\camera-extensions-1.6.0\AndroidManifest.xml:23:9-25:18
+51            <action android:name="androidx.camera.extensions.action.VENDOR_ACTION" />
+51-->[androidx.camera:camera-extensions:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fd6180f6541de62ebba133ef304f11cb\workspace\transformed\camera-extensions-1.6.0\AndroidManifest.xml:24:13-86
+51-->[androidx.camera:camera-extensions:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fd6180f6541de62ebba133ef304f11cb\workspace\transformed\camera-extensions-1.6.0\AndroidManifest.xml:24:21-83
+52        </intent>
+53    </queries>
+54
+55    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+55-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:7:5-86
+55-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:7:22-83
+56    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+56-->[host.exp.exponent:expo.modules.network:57.0.3] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a5c519271a2a1a28965ee7bac83e4d0f\workspace\transformed\expo.modules.network-57.0.3\AndroidManifest.xml:7:5-76
+56-->[host.exp.exponent:expo.modules.network:57.0.3] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a5c519271a2a1a28965ee7bac83e4d0f\workspace\transformed\expo.modules.network-57.0.3\AndroidManifest.xml:7:22-73
+57    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+57-->[host.exp.exponent:expo.modules.network:57.0.3] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a5c519271a2a1a28965ee7bac83e4d0f\workspace\transformed\expo.modules.network-57.0.3\AndroidManifest.xml:8:5-79
+57-->[host.exp.exponent:expo.modules.network:57.0.3] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a5c519271a2a1a28965ee7bac83e4d0f\workspace\transformed\expo.modules.network-57.0.3\AndroidManifest.xml:8:22-76
+58    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+58-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:7:5-81
+58-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:7:22-78
+59    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+59-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:8:5-77
+59-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:8:22-74
+60    <uses-permission android:name="android.permission.USE_BIOMETRIC" /> <!-- suppress DeprecatedClassUsageInspection -->
+60-->[androidx.biometric:biometric:1.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\dd4051f67212fc0fb1f990d56f1acb5d\workspace\transformed\biometric-1.1.0\AndroidManifest.xml:24:5-72
+60-->[androidx.biometric:biometric:1.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\dd4051f67212fc0fb1f990d56f1acb5d\workspace\transformed\biometric-1.1.0\AndroidManifest.xml:24:22-69
+61    <uses-permission android:name="android.permission.USE_FINGERPRINT" />
+61-->[androidx.biometric:biometric:1.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\dd4051f67212fc0fb1f990d56f1acb5d\workspace\transformed\biometric-1.1.0\AndroidManifest.xml:27:5-74
+61-->[androidx.biometric:biometric:1.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\dd4051f67212fc0fb1f990d56f1acb5d\workspace\transformed\biometric-1.1.0\AndroidManifest.xml:27:22-71
+62    <uses-permission android:name="android.permission.WAKE_LOCK" /> <!-- Required by older versions of Google Play services to create IID tokens -->
+62-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:24:5-68
+62-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:24:22-65
+63    <uses-permission android:name="com.google.android.c2dm.permission.RECEIVE" />
+63-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:26:5-82
+63-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:26:22-79
+64
+65    <permission
+65-->[androidx.core:core:1.18.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fe57996b2f0c187c6bdb882a4d2f5b00\workspace\transformed\core-1.18.0\AndroidManifest.xml:22:5-24:47
+66        android:name="com.fieldops.mobile.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+66-->[androidx.core:core:1.18.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fe57996b2f0c187c6bdb882a4d2f5b00\workspace\transformed\core-1.18.0\AndroidManifest.xml:23:9-81
+67        android:protectionLevel="signature" />
+67-->[androidx.core:core:1.18.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fe57996b2f0c187c6bdb882a4d2f5b00\workspace\transformed\core-1.18.0\AndroidManifest.xml:24:9-44
+68
+69    <uses-permission android:name="com.fieldops.mobile.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />
+69-->[androidx.core:core:1.18.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fe57996b2f0c187c6bdb882a4d2f5b00\workspace\transformed\core-1.18.0\AndroidManifest.xml:26:5-97
+69-->[androidx.core:core:1.18.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fe57996b2f0c187c6bdb882a4d2f5b00\workspace\transformed\core-1.18.0\AndroidManifest.xml:26:22-94
+70    <uses-permission android:name="com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE" /> <!-- for android -->
+70-->[com.android.installreferrer:installreferrer:2.2] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c5402532236af96e20c213b99fb73883\workspace\transformed\installreferrer-2.2\AndroidManifest.xml:9:5-110
+70-->[com.android.installreferrer:installreferrer:2.2] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c5402532236af96e20c213b99fb73883\workspace\transformed\installreferrer-2.2\AndroidManifest.xml:9:22-107
+71    <!-- <uses-permission android:name="com.android.launcher.permission.READ_SETTINGS"/> -->
+72    <!-- <uses-permission android:name="com.android.launcher.permission.WRITE_SETTINGS"/> -->
+73    <!-- <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" /> -->
+74    <!-- <uses-permission android:name="com.android.launcher.permission.UNINSTALL_SHORTCUT" /> -->
+75    <!-- for Samsung -->
+76    <uses-permission android:name="com.sec.android.provider.badge.permission.READ" />
+76-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:19:5-86
+76-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:19:22-83
+77    <uses-permission android:name="com.sec.android.provider.badge.permission.WRITE" /> <!-- for htc -->
+77-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:20:5-87
+77-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:20:22-84
+78    <uses-permission android:name="com.htc.launcher.permission.READ_SETTINGS" />
+78-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:23:5-81
+78-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:23:22-78
+79    <uses-permission android:name="com.htc.launcher.permission.UPDATE_SHORTCUT" /> <!-- for sony -->
+79-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:24:5-83
+79-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:24:22-80
+80    <uses-permission android:name="com.sonyericsson.home.permission.BROADCAST_BADGE" />
+80-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:27:5-88
+80-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:27:22-85
+81    <uses-permission android:name="com.sonymobile.home.permission.PROVIDER_INSERT_BADGE" /> <!-- for apex -->
+81-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:28:5-92
+81-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:28:22-89
+82    <uses-permission android:name="com.anddoes.launcher.permission.UPDATE_COUNT" /> <!-- for solid -->
+82-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:31:5-84
+82-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:31:22-81
+83    <uses-permission android:name="com.majeur.launcher.permission.UPDATE_BADGE" /> <!-- for huawei -->
+83-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:34:5-83
+83-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:34:22-80
+84    <uses-permission android:name="com.huawei.android.launcher.permission.CHANGE_BADGE" />
+84-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:37:5-91
+84-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:37:22-88
+85    <uses-permission android:name="com.huawei.android.launcher.permission.READ_SETTINGS" />
+85-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:38:5-92
+85-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:38:22-89
+86    <uses-permission android:name="com.huawei.android.launcher.permission.WRITE_SETTINGS" /> <!-- for ZUK -->
+86-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:39:5-93
+86-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:39:22-90
+87    <uses-permission android:name="android.permission.READ_APP_BADGE" /> <!-- for OPPO -->
+87-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:42:5-73
+87-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:42:22-70
+88    <uses-permission android:name="com.oppo.launcher.permission.READ_SETTINGS" />
+88-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:45:5-82
+88-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:45:22-79
+89    <uses-permission android:name="com.oppo.launcher.permission.WRITE_SETTINGS" /> <!-- for EvMe -->
+89-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:46:5-83
+89-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:46:22-80
+90    <uses-permission android:name="me.everything.badger.permission.BADGE_COUNT_READ" />
+90-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:49:5-88
+90-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:49:22-85
+91    <uses-permission android:name="me.everything.badger.permission.BADGE_COUNT_WRITE" />
+91-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:50:5-89
+91-->[me.leolin:ShortcutBadger:1.1.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\b53bf9b07c712276e50710e624b7e429\workspace\transformed\ShortcutBadger-1.1.22\AndroidManifest.xml:50:22-86
+92
+93    <application
+93-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:3-39:17
+94        android:name="com.fieldops.mobile.MainApplication"
+94-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:16-47
+95        android:allowBackup="true"
+95-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:162-188
+96        android:appComponentFactory="androidx.core.app.CoreComponentFactory"
+96-->[androidx.core:core:1.18.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fe57996b2f0c187c6bdb882a4d2f5b00\workspace\transformed\core-1.18.0\AndroidManifest.xml:28:18-86
+97        android:dataExtractionRules="@xml/secure_store_data_extraction_rules"
+97-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:351-420
+98        android:debuggable="true"
+99        android:enableOnBackInvokedCallback="false"
+99-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:248-291
+100        android:extractNativeLibs="false"
+101        android:fullBackupContent="@xml/secure_store_backup_rules"
+101-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:292-350
+102        android:icon="@mipmap/ic_launcher"
+102-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:81-115
+103        android:label="@string/app_name"
+103-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:48-80
+104        android:roundIcon="@mipmap/ic_launcher_round"
+104-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:116-161
+105        android:supportsRtl="true"
+105-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:221-247
+106        android:theme="@style/AppTheme"
+106-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:21:189-220
+107        android:usesCleartextTraffic="true" >
+107-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\debug\AndroidManifest.xml:6:18-53
+108        <meta-data
+108-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:22:5-83
+109            android:name="expo.modules.updates.ENABLED"
+109-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:22:16-59
+110            android:value="false" />
+110-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:22:60-81
+111        <meta-data
+111-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:23:5-102
+112            android:name="expo.modules.updates.ENABLE_BSDIFF_PATCH_SUPPORT"
+112-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:23:16-79
+113            android:value="true" />
+113-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:23:80-100
+114        <meta-data
+114-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:24:5-105
+115            android:name="expo.modules.updates.EXPO_UPDATES_CHECK_ON_LAUNCH"
+115-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:24:16-80
+116            android:value="ALWAYS" />
+116-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:24:81-103
+117        <meta-data
+117-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:25:5-99
+118            android:name="expo.modules.updates.EXPO_UPDATES_LAUNCH_WAIT_MS"
+118-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:25:16-79
+119            android:value="0" />
+119-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:25:80-97
+120
+121        <activity
+121-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:5-38:16
+122            android:name="com.fieldops.mobile.MainActivity"
+122-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:15-43
+123            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|assetsPaths"
+123-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:44-165
+124            android:exported="true"
+124-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:287-310
+125            android:launchMode="singleTask"
+125-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:166-197
+126            android:screenOrientation="portrait"
+126-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:311-347
+127            android:theme="@style/Theme.App.SplashScreen"
+127-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:241-286
+128            android:windowSoftInputMode="adjustResize" >
+128-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:26:198-240
+129            <intent-filter>
+129-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:27:7-30:23
+130                <action android:name="android.intent.action.MAIN" />
+130-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:28:9-60
+130-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:28:17-58
+131
+132                <category android:name="android.intent.category.LAUNCHER" />
+132-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:29:9-68
+132-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:29:19-66
+133            </intent-filter>
+134            <intent-filter>
+134-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:31:7-37:23
+135                <action android:name="android.intent.action.VIEW" />
+135-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:16:7-58
+135-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:16:15-56
+136
+137                <category android:name="android.intent.category.DEFAULT" />
+137-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:33:9-67
+137-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:33:19-65
+138                <category android:name="android.intent.category.BROWSABLE" />
+138-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:17:7-67
+138-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:17:17-65
+139
+140                <data android:scheme="fieldops" />
+140-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:7-37
+140-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:13-35
+141                <data android:scheme="exp+fieldops-mobile" />
+141-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:7-37
+141-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:13-35
+142            </intent-filter>
+143        </activity>
+144
+145        <provider
+145-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:20:9-28:20
+146            android:name="com.reactnativecommunity.webview.RNCWebViewFileProvider"
+146-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:21:13-83
+147            android:authorities="com.fieldops.mobile.fileprovider"
+147-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:22:13-64
+148            android:exported="false"
+148-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:23:13-37
+149            android:grantUriPermissions="true" >
+149-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:24:13-47
+150            <meta-data
+150-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:25:13-27:63
+151                android:name="android.support.FILE_PROVIDER_PATHS"
+151-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:26:17-67
+152                android:resource="@xml/file_provider_paths" />
+152-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:27:17-60
+153        </provider>
+154
+155        <meta-data
+155-->[:expo-modules-core] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-modules-core\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:9:9-11:89
+156            android:name="org.unimodules.core.AppLoader#react-native-headless"
+156-->[:expo-modules-core] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-modules-core\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:10:13-79
+157            android:value="expo.modules.adapters.react.apploader.RNHeadlessAppLoader" />
+157-->[:expo-modules-core] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-modules-core\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:11:13-86
+158        <meta-data
+158-->[:expo-modules-core] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-modules-core\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:12:9-15:45
+159            android:name="com.facebook.soloader.enabled"
+159-->[:expo-modules-core] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-modules-core\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:13:13-57
+160            android:value="true" />
+160-->[:expo-modules-core] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-modules-core\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:14:13-33
+161        <meta-data
+161-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:14:9-16:42
+162            android:name="com.google.mlkit.vision.DEPENDENCIES"
+162-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:15:13-64
+163            android:value="barcode_ui" />
+163-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:16:13-39
+164
+165        <activity
+165-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:18:9-22:75
+166            android:name="expo.modules.devlauncher.launcher.DevLauncherActivity"
+166-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:19:13-81
+167            android:exported="true"
+167-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:20:13-36
+168            android:launchMode="singleTask"
+168-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:21:13-44
+169            android:theme="@style/Theme.AppCompat.DayNight.NoActionBar" />
+169-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:22:13-72
+170        <activity
+170-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:23:9-36:20
+171            android:name="expo.modules.devlauncher.compose.AuthActivity"
+171-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:24:13-73
+172            android:exported="true"
+172-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:25:13-36
+173            android:launchMode="singleTask"
+173-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:26:13-44
+174            android:theme="@style/Theme.AppCompat.DayNight.NoActionBar" >
+174-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:27:13-72
+175            <intent-filter>
+175-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:28:13-35:29
+176                <action android:name="android.intent.action.VIEW" />
+176-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:16:7-58
+176-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:16:15-56
+177
+178                <category android:name="android.intent.category.DEFAULT" />
+178-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:33:9-67
+178-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:33:19-65
+179                <category android:name="android.intent.category.BROWSABLE" />
+179-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:17:7-67
+179-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:17:17-65
+180
+181                <data android:scheme="expo-dev-launcher" />
+181-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:7-37
+181-->C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\android\app\src\main\AndroidManifest.xml:18:13-35
+182            </intent-filter>
+183        </activity>
+184        <activity
+184-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:37:9-40:70
+185            android:name="expo.modules.devlauncher.launcher.errors.DevLauncherErrorActivity"
+185-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:38:13-93
+186            android:screenOrientation="portrait"
+186-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:39:13-49
+187            android:theme="@style/Theme.DevLauncher.ErrorActivity" />
+187-->[:expo-dev-launcher] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\expo-dev-launcher\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:40:13-67
+188
+189        <provider
+189-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:25:9-34:20
+190            android:name="expo.modules.filesystem.FileSystemFileProvider"
+190-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:26:13-74
+191            android:authorities="com.fieldops.mobile.FileSystemFileProvider"
+191-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:27:13-74
+192            android:exported="false"
+192-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:28:13-37
+193            android:grantUriPermissions="true" >
+193-->[host.exp.exponent:expo.modules.filesystem:57.0.7] C:\Users\Admin\.gradle\caches\9.3.1\transforms\32e13e36a79449e61486b7db7e1f32f7\workspace\transformed\expo.modules.filesystem-57.0.7\AndroidManifest.xml:29:13-47
+194            <meta-data
+194-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:25:13-27:63
+195                android:name="android.support.FILE_PROVIDER_PATHS"
+195-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:26:17-67
+196                android:resource="@xml/file_system_provider_paths" />
+196-->[:react-native-webview] C:\Users\Admin\Documents\GitHub\fieldops-project\mobile\node_modules\react-native-webview\android\build\intermediates\merged_manifest\debug\processDebugManifest\AndroidManifest.xml:27:17-60
+197        </provider>
+198
+199        <activity
+199-->[com.facebook.react:react-android:0.86.3] C:\Users\Admin\.gradle\caches\9.3.1\transforms\d73dbafd10dd0e47b6105d90090437d8\workspace\transformed\react-android-0.86.3-debug\AndroidManifest.xml:19:9-21:40
+200            android:name="com.facebook.react.devsupport.DevSettingsActivity"
+200-->[com.facebook.react:react-android:0.86.3] C:\Users\Admin\.gradle\caches\9.3.1\transforms\d73dbafd10dd0e47b6105d90090437d8\workspace\transformed\react-android-0.86.3-debug\AndroidManifest.xml:20:13-77
+201            android:exported="false" />
+201-->[com.facebook.react:react-android:0.86.3] C:\Users\Admin\.gradle\caches\9.3.1\transforms\d73dbafd10dd0e47b6105d90090437d8\workspace\transformed\react-android-0.86.3-debug\AndroidManifest.xml:21:13-37
+202
+203        <service
+203-->[host.exp.exponent:expo.modules.location:57.0.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\22a04b8f99e2768c349235df759fb569\workspace\transformed\expo.modules.location-57.0.22\AndroidManifest.xml:11:9-14:56
+204            android:name="expo.modules.location.services.LocationTaskService"
+204-->[host.exp.exponent:expo.modules.location:57.0.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\22a04b8f99e2768c349235df759fb569\workspace\transformed\expo.modules.location-57.0.22\AndroidManifest.xml:12:13-78
+205            android:exported="false"
+205-->[host.exp.exponent:expo.modules.location:57.0.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\22a04b8f99e2768c349235df759fb569\workspace\transformed\expo.modules.location-57.0.22\AndroidManifest.xml:13:13-37
+206            android:foregroundServiceType="location" />
+206-->[host.exp.exponent:expo.modules.location:57.0.22] C:\Users\Admin\.gradle\caches\9.3.1\transforms\22a04b8f99e2768c349235df759fb569\workspace\transformed\expo.modules.location-57.0.22\AndroidManifest.xml:14:13-53
+207        <service
+207-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:11:9-17:19
+208            android:name="expo.modules.notifications.service.ExpoFirebaseMessagingService"
+208-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:12:13-91
+209            android:exported="false" >
+209-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:13:13-37
+210            <intent-filter android:priority="-1" >
+210-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:14:13-16:29
+210-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:14:28-49
+211                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+211-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:15:17-78
+211-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:15:25-75
+212            </intent-filter>
+213        </service>
+214
+215        <receiver
+215-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:19:9-31:20
+216            android:name="expo.modules.notifications.service.NotificationsService"
+216-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:20:13-83
+217            android:enabled="true"
+217-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:21:13-35
+218            android:exported="false" >
+218-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:22:13-37
+219            <intent-filter android:priority="-1" >
+219-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:23:13-30:29
+219-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:23:28-49
+220                <action android:name="expo.modules.notifications.NOTIFICATION_EVENT" />
+220-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:24:17-88
+220-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:24:25-85
+221                <action android:name="android.intent.action.BOOT_COMPLETED" />
+221-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:25:17-79
+221-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:25:25-76
+222                <action android:name="android.intent.action.REBOOT" />
+222-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:26:17-71
+222-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:26:25-68
+223                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+223-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:27:17-82
+223-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:27:25-79
+224                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+224-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:28:17-82
+224-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:28:25-79
+225                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+225-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:29:17-84
+225-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:29:25-81
+226            </intent-filter>
+227        </receiver>
+228
+229        <activity
+229-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:33:9-40:75
+230            android:name="expo.modules.notifications.service.NotificationForwarderActivity"
+230-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:34:13-92
+231            android:excludeFromRecents="true"
+231-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:35:13-46
+232            android:exported="false"
+232-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:36:13-37
+233            android:launchMode="standard"
+233-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:37:13-42
+234            android:noHistory="true"
+234-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:38:13-37
+235            android:taskAffinity=""
+235-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:39:13-36
+236            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+236-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:40:13-72
+237
+238        <receiver
+238-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:8:9-16:20
+239            android:name="expo.modules.taskManager.TaskBroadcastReceiver"
+239-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:9:13-74
+240            android:exported="false" >
+240-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:10:13-37
+241            <intent-filter>
+241-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:11:13-15:29
+242                <action android:name="expo.modules.taskManager.TaskBroadcastReceiver.INTENT_ACTION" />
+242-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:12:17-103
+242-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:12:25-100
+243                <action android:name="android.intent.action.BOOT_COMPLETED" />
+243-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:25:17-79
+243-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:25:25-76
+244                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+244-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:29:17-84
+244-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:29:25-81
+245            </intent-filter>
+246        </receiver>
+247
+248        <service
+248-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:18:9-22:72
+249            android:name="expo.modules.taskManager.TaskJobService"
+249-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:19:13-67
+250            android:enabled="true"
+250-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:20:13-35
+251            android:exported="false"
+251-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:21:13-37
+252            android:permission="android.permission.BIND_JOB_SERVICE" />
+252-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:22:13-69
+253
+254        <meta-data
+254-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:24:9-26:36
+255            android:name="expo.modules.taskManager.oneAppId"
+255-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:25:13-61
+256            android:value="true" />
+256-->[host.exp.exponent:expo.modules.taskmanager:57.0.21] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f3554ba6f7e65a2dff953c567f612517\workspace\transformed\expo.modules.taskmanager-57.0.21\AndroidManifest.xml:26:13-33
+257
+258        <uses-library
+258-->[androidx.camera:camera-extensions:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fd6180f6541de62ebba133ef304f11cb\workspace\transformed\camera-extensions-1.6.0\AndroidManifest.xml:29:9-31:40
+259            android:name="androidx.camera.extensions.impl"
+259-->[androidx.camera:camera-extensions:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fd6180f6541de62ebba133ef304f11cb\workspace\transformed\camera-extensions-1.6.0\AndroidManifest.xml:30:13-59
+260            android:required="false" />
+260-->[androidx.camera:camera-extensions:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\fd6180f6541de62ebba133ef304f11cb\workspace\transformed\camera-extensions-1.6.0\AndroidManifest.xml:31:13-37
+261
+262        <service
+262-->[androidx.camera:camera-camera2:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\8e24b1bb0e6f5b49ec3c6d60cf9b281f\workspace\transformed\camera-camera2-1.6.0\AndroidManifest.xml:24:9-33:19
+263            android:name="androidx.camera.core.impl.MetadataHolderService"
+263-->[androidx.camera:camera-camera2:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\8e24b1bb0e6f5b49ec3c6d60cf9b281f\workspace\transformed\camera-camera2-1.6.0\AndroidManifest.xml:25:13-75
+264            android:enabled="false"
+264-->[androidx.camera:camera-camera2:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\8e24b1bb0e6f5b49ec3c6d60cf9b281f\workspace\transformed\camera-camera2-1.6.0\AndroidManifest.xml:26:13-36
+265            android:exported="false" >
+265-->[androidx.camera:camera-camera2:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\8e24b1bb0e6f5b49ec3c6d60cf9b281f\workspace\transformed\camera-camera2-1.6.0\AndroidManifest.xml:27:13-37
+266            <meta-data
+266-->[androidx.camera:camera-camera2:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\8e24b1bb0e6f5b49ec3c6d60cf9b281f\workspace\transformed\camera-camera2-1.6.0\AndroidManifest.xml:30:13-32:89
+267                android:name="androidx.camera.core.impl.MetadataHolderService.DEFAULT_CONFIG_PROVIDER"
+267-->[androidx.camera:camera-camera2:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\8e24b1bb0e6f5b49ec3c6d60cf9b281f\workspace\transformed\camera-camera2-1.6.0\AndroidManifest.xml:31:17-103
+268                android:value="androidx.camera.camera2.Camera2Config$DefaultProvider" />
+268-->[androidx.camera:camera-camera2:1.6.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\8e24b1bb0e6f5b49ec3c6d60cf9b281f\workspace\transformed\camera-camera2-1.6.0\AndroidManifest.xml:32:17-86
+269        </service>
+270        <!--
+271        This activity is an invisible delegate activity to start scanner activity
+272        and receive result, so it's unnecessary to support screen orientation and
+273        we can avoid any side effect from activity recreation in any case.
+274        -->
+275        <activity
+275-->[com.google.android.gms:play-services-code-scanner:16.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f27cddeb6b5673de44ac0d09bb2b5d02\workspace\transformed\play-services-code-scanner-16.1.0\AndroidManifest.xml:15:9-20:20
+276            android:name="com.google.mlkit.vision.codescanner.internal.GmsBarcodeScanningDelegateActivity"
+276-->[com.google.android.gms:play-services-code-scanner:16.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f27cddeb6b5673de44ac0d09bb2b5d02\workspace\transformed\play-services-code-scanner-16.1.0\AndroidManifest.xml:16:13-107
+277            android:exported="false"
+277-->[com.google.android.gms:play-services-code-scanner:16.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f27cddeb6b5673de44ac0d09bb2b5d02\workspace\transformed\play-services-code-scanner-16.1.0\AndroidManifest.xml:17:13-37
+278            android:screenOrientation="portrait" >
+278-->[com.google.android.gms:play-services-code-scanner:16.1.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\f27cddeb6b5673de44ac0d09bb2b5d02\workspace\transformed\play-services-code-scanner-16.1.0\AndroidManifest.xml:18:13-49
+279        </activity>
+280
+281        <service
+281-->[com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\25c3c226d4d979a4b7d96a0ba333053f\workspace\transformed\play-services-mlkit-barcode-scanning-18.3.1\AndroidManifest.xml:9:9-15:19
+282            android:name="com.google.mlkit.common.internal.MlKitComponentDiscoveryService"
+282-->[com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\25c3c226d4d979a4b7d96a0ba333053f\workspace\transformed\play-services-mlkit-barcode-scanning-18.3.1\AndroidManifest.xml:10:13-91
+283            android:directBootAware="true"
+283-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:17:13-43
+284            android:exported="false" >
+284-->[com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\25c3c226d4d979a4b7d96a0ba333053f\workspace\transformed\play-services-mlkit-barcode-scanning-18.3.1\AndroidManifest.xml:11:13-37
+285            <meta-data
+285-->[com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\25c3c226d4d979a4b7d96a0ba333053f\workspace\transformed\play-services-mlkit-barcode-scanning-18.3.1\AndroidManifest.xml:12:13-14:85
+286                android:name="com.google.firebase.components:com.google.mlkit.vision.barcode.internal.BarcodeRegistrar"
+286-->[com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\25c3c226d4d979a4b7d96a0ba333053f\workspace\transformed\play-services-mlkit-barcode-scanning-18.3.1\AndroidManifest.xml:13:17-120
+287                android:value="com.google.firebase.components.ComponentRegistrar" />
+287-->[com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\25c3c226d4d979a4b7d96a0ba333053f\workspace\transformed\play-services-mlkit-barcode-scanning-18.3.1\AndroidManifest.xml:14:17-82
+288            <meta-data
+288-->[com.google.mlkit:vision-common:17.3.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\935ee2c9f64d2c335765954b18b8093d\workspace\transformed\vision-common-17.3.0\AndroidManifest.xml:12:13-14:85
+289                android:name="com.google.firebase.components:com.google.mlkit.vision.common.internal.VisionCommonRegistrar"
+289-->[com.google.mlkit:vision-common:17.3.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\935ee2c9f64d2c335765954b18b8093d\workspace\transformed\vision-common-17.3.0\AndroidManifest.xml:13:17-124
+290                android:value="com.google.firebase.components.ComponentRegistrar" />
+290-->[com.google.mlkit:vision-common:17.3.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\935ee2c9f64d2c335765954b18b8093d\workspace\transformed\vision-common-17.3.0\AndroidManifest.xml:14:17-82
+291            <meta-data
+291-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:20:13-22:85
+292                android:name="com.google.firebase.components:com.google.mlkit.common.internal.CommonComponentRegistrar"
+292-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:21:17-120
+293                android:value="com.google.firebase.components.ComponentRegistrar" />
+293-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:22:17-82
+294        </service>
+295
+296        <provider
+296-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:9:9-13:38
+297            android:name="com.google.mlkit.common.internal.MlKitInitProvider"
+297-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:10:13-78
+298            android:authorities="com.fieldops.mobile.mlkitinitprovider"
+298-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:11:13-69
+299            android:exported="false"
+299-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:12:13-37
+300            android:initOrder="99" />
+300-->[com.google.mlkit:common:18.11.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\367d01a0115e5fa172d0ee023912cd7a\workspace\transformed\common-18.11.0\AndroidManifest.xml:13:13-35
+301
+302        <receiver
+302-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:29:9-40:20
+303            android:name="com.google.firebase.iid.FirebaseInstanceIdReceiver"
+303-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:30:13-78
+304            android:exported="true"
+304-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:31:13-36
+305            android:permission="com.google.android.c2dm.permission.SEND" >
+305-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:32:13-73
+306            <intent-filter>
+306-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:33:13-35:29
+307                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+307-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:34:17-81
+307-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:34:25-78
+308            </intent-filter>
+309
+310            <meta-data
+310-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:37:13-39:40
+311                android:name="com.google.android.gms.cloudmessaging.FINISHED_AFTER_HANDLED"
+311-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:38:17-92
+312                android:value="true" />
+312-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:39:17-37
+313        </receiver>
+314        <!--
+315             FirebaseMessagingService performs security checks at runtime,
+316             but set to not exported to explicitly avoid allowing another app to call it.
+317        -->
+318        <service
+318-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:46:9-53:19
+319            android:name="com.google.firebase.messaging.FirebaseMessagingService"
+319-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:47:13-82
+320            android:directBootAware="true"
+320-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:48:13-43
+321            android:exported="false" >
+321-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:49:13-37
+322            <intent-filter android:priority="-500" >
+322-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:14:13-16:29
+322-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:14:28-49
+323                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+323-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:15:17-78
+323-->[host.exp.exponent:expo.modules.notifications:57.0.24] C:\Users\Admin\.gradle\caches\9.3.1\transforms\c352974758917c7993688989d90a1db3\workspace\transformed\expo.modules.notifications-57.0.24\AndroidManifest.xml:15:25-75
+324            </intent-filter>
+325        </service>
+326        <service
+326-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:54:9-63:19
+327            android:name="com.google.firebase.components.ComponentDiscoveryService"
+327-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:55:13-84
+328            android:directBootAware="true"
+328-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:32:13-43
+329            android:exported="false" >
+329-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:56:13-37
+330            <meta-data
+330-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:57:13-59:85
+331                android:name="com.google.firebase.components:com.google.firebase.messaging.FirebaseMessagingKtxRegistrar"
+331-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:58:17-122
+332                android:value="com.google.firebase.components.ComponentRegistrar" />
+332-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:59:17-82
+333            <meta-data
+333-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:60:13-62:85
+334                android:name="com.google.firebase.components:com.google.firebase.messaging.FirebaseMessagingRegistrar"
+334-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:61:17-119
+335                android:value="com.google.firebase.components.ComponentRegistrar" />
+335-->[com.google.firebase:firebase-messaging:25.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bc59bc13a21ea31ce92d28e2e29d1d64\workspace\transformed\firebase-messaging-25.0.1\AndroidManifest.xml:62:17-82
+336            <meta-data
+336-->[com.google.firebase:firebase-installations:18.0.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a68d4ef348816ec38a32608309ed1655\workspace\transformed\firebase-installations-18.0.0\AndroidManifest.xml:15:13-17:85
+337                android:name="com.google.firebase.components:com.google.firebase.installations.FirebaseInstallationsKtxRegistrar"
+337-->[com.google.firebase:firebase-installations:18.0.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a68d4ef348816ec38a32608309ed1655\workspace\transformed\firebase-installations-18.0.0\AndroidManifest.xml:16:17-130
+338                android:value="com.google.firebase.components.ComponentRegistrar" />
+338-->[com.google.firebase:firebase-installations:18.0.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a68d4ef348816ec38a32608309ed1655\workspace\transformed\firebase-installations-18.0.0\AndroidManifest.xml:17:17-82
+339            <meta-data
+339-->[com.google.firebase:firebase-installations:18.0.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a68d4ef348816ec38a32608309ed1655\workspace\transformed\firebase-installations-18.0.0\AndroidManifest.xml:18:13-20:85
+340                android:name="com.google.firebase.components:com.google.firebase.installations.FirebaseInstallationsRegistrar"
+340-->[com.google.firebase:firebase-installations:18.0.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a68d4ef348816ec38a32608309ed1655\workspace\transformed\firebase-installations-18.0.0\AndroidManifest.xml:19:17-127
+341                android:value="com.google.firebase.components.ComponentRegistrar" />
+341-->[com.google.firebase:firebase-installations:18.0.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a68d4ef348816ec38a32608309ed1655\workspace\transformed\firebase-installations-18.0.0\AndroidManifest.xml:20:17-82
+342            <meta-data
+342-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:35:13-37:85
+343                android:name="com.google.firebase.components:com.google.firebase.FirebaseCommonKtxRegistrar"
+343-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:36:17-109
+344                android:value="com.google.firebase.components.ComponentRegistrar" />
+344-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:37:17-82
+345            <meta-data
+345-->[com.google.firebase:firebase-datatransport:18.2.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\affd46925ffa7a28a2b1c3544d70c7bd\workspace\transformed\firebase-datatransport-18.2.0\AndroidManifest.xml:25:13-27:85
+346                android:name="com.google.firebase.components:com.google.firebase.datatransport.TransportRegistrar"
+346-->[com.google.firebase:firebase-datatransport:18.2.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\affd46925ffa7a28a2b1c3544d70c7bd\workspace\transformed\firebase-datatransport-18.2.0\AndroidManifest.xml:26:17-115
+347                android:value="com.google.firebase.components.ComponentRegistrar" />
+347-->[com.google.firebase:firebase-datatransport:18.2.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\affd46925ffa7a28a2b1c3544d70c7bd\workspace\transformed\firebase-datatransport-18.2.0\AndroidManifest.xml:27:17-82
+348        </service>
+349
+350        <provider
+350-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:23:9-28:39
+351            android:name="com.google.firebase.provider.FirebaseInitProvider"
+351-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:24:13-77
+352            android:authorities="com.fieldops.mobile.firebaseinitprovider"
+352-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:25:13-72
+353            android:directBootAware="true"
+353-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:26:13-43
+354            android:exported="false"
+354-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:27:13-37
+355            android:initOrder="100" />
+355-->[com.google.firebase:firebase-common:22.0.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\292a12c09914fea7874007e042b7739b\workspace\transformed\firebase-common-22.0.1\AndroidManifest.xml:28:13-36
+356
+357        <activity
+357-->[com.google.android.gms:play-services-base:18.5.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\173f53c5194e38bfc8b8d9b5e83f96ac\workspace\transformed\play-services-base-18.5.0\AndroidManifest.xml:5:9-173
+358            android:name="com.google.android.gms.common.api.GoogleApiActivity"
+358-->[com.google.android.gms:play-services-base:18.5.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\173f53c5194e38bfc8b8d9b5e83f96ac\workspace\transformed\play-services-base-18.5.0\AndroidManifest.xml:5:19-85
+359            android:exported="false"
+359-->[com.google.android.gms:play-services-base:18.5.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\173f53c5194e38bfc8b8d9b5e83f96ac\workspace\transformed\play-services-base-18.5.0\AndroidManifest.xml:5:146-170
+360            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+360-->[com.google.android.gms:play-services-base:18.5.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\173f53c5194e38bfc8b8d9b5e83f96ac\workspace\transformed\play-services-base-18.5.0\AndroidManifest.xml:5:86-145
+361
+362        <provider
+362-->[org.jetbrains.compose.components:components-resources-android:1.9.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1c0c121f7d448db5625de0f75cf2b68d\workspace\transformed\library-release\AndroidManifest.xml:8:9-13:20
+363            android:name="org.jetbrains.compose.resources.AndroidContextProvider"
+363-->[org.jetbrains.compose.components:components-resources-android:1.9.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1c0c121f7d448db5625de0f75cf2b68d\workspace\transformed\library-release\AndroidManifest.xml:9:13-82
+364            android:authorities="com.fieldops.mobile.resources.AndroidContextProvider"
+364-->[org.jetbrains.compose.components:components-resources-android:1.9.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1c0c121f7d448db5625de0f75cf2b68d\workspace\transformed\library-release\AndroidManifest.xml:10:13-84
+365            android:enabled="true"
+365-->[org.jetbrains.compose.components:components-resources-android:1.9.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1c0c121f7d448db5625de0f75cf2b68d\workspace\transformed\library-release\AndroidManifest.xml:11:13-35
+366            android:exported="false" >
+366-->[org.jetbrains.compose.components:components-resources-android:1.9.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1c0c121f7d448db5625de0f75cf2b68d\workspace\transformed\library-release\AndroidManifest.xml:12:13-37
+367        </provider>
+368
+369        <activity
+369-->[androidx.compose.ui:ui-tooling-android:1.11.0-beta02] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1775fcb7c6c97bfaea145516d57df5f1\workspace\transformed\ui-tooling\AndroidManifest.xml:23:9-25:39
+370            android:name="androidx.compose.ui.tooling.PreviewActivity"
+370-->[androidx.compose.ui:ui-tooling-android:1.11.0-beta02] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1775fcb7c6c97bfaea145516d57df5f1\workspace\transformed\ui-tooling\AndroidManifest.xml:24:13-71
+371            android:exported="true" />
+371-->[androidx.compose.ui:ui-tooling-android:1.11.0-beta02] C:\Users\Admin\.gradle\caches\9.3.1\transforms\1775fcb7c6c97bfaea145516d57df5f1\workspace\transformed\ui-tooling\AndroidManifest.xml:25:13-36
+372
+373        <provider
+373-->[androidx.emoji2:emoji2:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bb45a7dfac6c630a137606392ce7b121\workspace\transformed\emoji2-1.4.0\AndroidManifest.xml:24:9-32:20
+374            android:name="androidx.startup.InitializationProvider"
+374-->[androidx.emoji2:emoji2:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bb45a7dfac6c630a137606392ce7b121\workspace\transformed\emoji2-1.4.0\AndroidManifest.xml:25:13-67
+375            android:authorities="com.fieldops.mobile.androidx-startup"
+375-->[androidx.emoji2:emoji2:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bb45a7dfac6c630a137606392ce7b121\workspace\transformed\emoji2-1.4.0\AndroidManifest.xml:26:13-68
+376            android:exported="false" >
+376-->[androidx.emoji2:emoji2:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bb45a7dfac6c630a137606392ce7b121\workspace\transformed\emoji2-1.4.0\AndroidManifest.xml:27:13-37
+377            <meta-data
+377-->[androidx.emoji2:emoji2:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bb45a7dfac6c630a137606392ce7b121\workspace\transformed\emoji2-1.4.0\AndroidManifest.xml:29:13-31:52
+378                android:name="androidx.emoji2.text.EmojiCompatInitializer"
+378-->[androidx.emoji2:emoji2:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bb45a7dfac6c630a137606392ce7b121\workspace\transformed\emoji2-1.4.0\AndroidManifest.xml:30:17-75
+379                android:value="androidx.startup" />
+379-->[androidx.emoji2:emoji2:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\bb45a7dfac6c630a137606392ce7b121\workspace\transformed\emoji2-1.4.0\AndroidManifest.xml:31:17-49
+380            <meta-data
+380-->[androidx.lifecycle:lifecycle-process:2.10.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\3f8e1b11fe0cd1be383651de2f7449e5\workspace\transformed\lifecycle-process-2.10.0\AndroidManifest.xml:29:13-31:52
+381                android:name="androidx.lifecycle.ProcessLifecycleInitializer"
+381-->[androidx.lifecycle:lifecycle-process:2.10.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\3f8e1b11fe0cd1be383651de2f7449e5\workspace\transformed\lifecycle-process-2.10.0\AndroidManifest.xml:30:17-78
+382                android:value="androidx.startup" />
+382-->[androidx.lifecycle:lifecycle-process:2.10.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\3f8e1b11fe0cd1be383651de2f7449e5\workspace\transformed\lifecycle-process-2.10.0\AndroidManifest.xml:31:17-49
+383            <meta-data
+383-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:29:13-31:52
+384                android:name="androidx.profileinstaller.ProfileInstallerInitializer"
+384-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:30:17-85
+385                android:value="androidx.startup" />
+385-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:31:17-49
+386        </provider>
+387
+388        <uses-library
+388-->[androidx.window:window:1.5.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a8c8d5558d300f81273cfbc5bf259f67\workspace\transformed\window-1.5.1\AndroidManifest.xml:23:9-25:40
+389            android:name="androidx.window.extensions"
+389-->[androidx.window:window:1.5.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a8c8d5558d300f81273cfbc5bf259f67\workspace\transformed\window-1.5.1\AndroidManifest.xml:24:13-54
+390            android:required="false" />
+390-->[androidx.window:window:1.5.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a8c8d5558d300f81273cfbc5bf259f67\workspace\transformed\window-1.5.1\AndroidManifest.xml:25:13-37
+391        <uses-library
+391-->[androidx.window:window:1.5.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a8c8d5558d300f81273cfbc5bf259f67\workspace\transformed\window-1.5.1\AndroidManifest.xml:26:9-28:40
+392            android:name="androidx.window.sidecar"
+392-->[androidx.window:window:1.5.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a8c8d5558d300f81273cfbc5bf259f67\workspace\transformed\window-1.5.1\AndroidManifest.xml:27:13-51
+393            android:required="false" />
+393-->[androidx.window:window:1.5.1] C:\Users\Admin\.gradle\caches\9.3.1\transforms\a8c8d5558d300f81273cfbc5bf259f67\workspace\transformed\window-1.5.1\AndroidManifest.xml:28:13-37
+394
+395        <meta-data
+395-->[com.google.android.gms:play-services-basement:18.10.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\9afaac85962f764f6bd779dfde3e5e36\workspace\transformed\play-services-basement-18.10.0\AndroidManifest.xml:21:9-23:69
+396            android:name="com.google.android.gms.version"
+396-->[com.google.android.gms:play-services-basement:18.10.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\9afaac85962f764f6bd779dfde3e5e36\workspace\transformed\play-services-basement-18.10.0\AndroidManifest.xml:22:13-58
+397            android:value="@integer/google_play_services_version" />
+397-->[com.google.android.gms:play-services-basement:18.10.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\9afaac85962f764f6bd779dfde3e5e36\workspace\transformed\play-services-basement-18.10.0\AndroidManifest.xml:23:13-66
+398
+399        <receiver
+399-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:34:9-52:20
+400            android:name="androidx.profileinstaller.ProfileInstallReceiver"
+400-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:35:13-76
+401            android:directBootAware="false"
+401-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:36:13-44
+402            android:enabled="true"
+402-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:37:13-35
+403            android:exported="true"
+403-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:38:13-36
+404            android:permission="android.permission.DUMP" >
+404-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:39:13-57
+405            <intent-filter>
+405-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:40:13-42:29
+406                <action android:name="androidx.profileinstaller.action.INSTALL_PROFILE" />
+406-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:41:17-91
+406-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:41:25-88
+407            </intent-filter>
+408            <intent-filter>
+408-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:43:13-45:29
+409                <action android:name="androidx.profileinstaller.action.SKIP_FILE" />
+409-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:44:17-85
+409-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:44:25-82
+410            </intent-filter>
+411            <intent-filter>
+411-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:46:13-48:29
+412                <action android:name="androidx.profileinstaller.action.SAVE_PROFILE" />
+412-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:47:17-88
+412-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:47:25-85
+413            </intent-filter>
+414            <intent-filter>
+414-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:49:13-51:29
+415                <action android:name="androidx.profileinstaller.action.BENCHMARK_OPERATION" />
+415-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:50:17-95
+415-->[androidx.profileinstaller:profileinstaller:1.4.0] C:\Users\Admin\.gradle\caches\9.3.1\transforms\4c62fabd4aa4c0bdf9abc5ef32c83f9b\workspace\transformed\profileinstaller-1.4.0\AndroidManifest.xml:50:25-92
+416            </intent-filter>
+417        </receiver>
+418
+419        <service
+419-->[com.google.android.datatransport:transport-backend-cct:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\89a7d2754b2e58cc710bb3ca512877e6\workspace\transformed\transport-backend-cct-3.1.9\AndroidManifest.xml:28:9-34:19
+420            android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery"
+420-->[com.google.android.datatransport:transport-backend-cct:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\89a7d2754b2e58cc710bb3ca512877e6\workspace\transformed\transport-backend-cct-3.1.9\AndroidManifest.xml:29:13-103
+421            android:exported="false" >
+421-->[com.google.android.datatransport:transport-backend-cct:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\89a7d2754b2e58cc710bb3ca512877e6\workspace\transformed\transport-backend-cct-3.1.9\AndroidManifest.xml:30:13-37
+422            <meta-data
+422-->[com.google.android.datatransport:transport-backend-cct:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\89a7d2754b2e58cc710bb3ca512877e6\workspace\transformed\transport-backend-cct-3.1.9\AndroidManifest.xml:31:13-33:39
+423                android:name="backend:com.google.android.datatransport.cct.CctBackendFactory"
+423-->[com.google.android.datatransport:transport-backend-cct:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\89a7d2754b2e58cc710bb3ca512877e6\workspace\transformed\transport-backend-cct-3.1.9\AndroidManifest.xml:32:17-94
+424                android:value="cct" />
+424-->[com.google.android.datatransport:transport-backend-cct:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\89a7d2754b2e58cc710bb3ca512877e6\workspace\transformed\transport-backend-cct-3.1.9\AndroidManifest.xml:33:17-36
+425        </service>
+426        <service
+426-->[com.google.android.datatransport:transport-runtime:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\5db4d5ceede3998bea4b7154c9f8989d\workspace\transformed\transport-runtime-3.1.9\AndroidManifest.xml:26:9-30:19
+427            android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService"
+427-->[com.google.android.datatransport:transport-runtime:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\5db4d5ceede3998bea4b7154c9f8989d\workspace\transformed\transport-runtime-3.1.9\AndroidManifest.xml:27:13-117
+428            android:exported="false"
+428-->[com.google.android.datatransport:transport-runtime:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\5db4d5ceede3998bea4b7154c9f8989d\workspace\transformed\transport-runtime-3.1.9\AndroidManifest.xml:28:13-37
+429            android:permission="android.permission.BIND_JOB_SERVICE" >
+429-->[com.google.android.datatransport:transport-runtime:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\5db4d5ceede3998bea4b7154c9f8989d\workspace\transformed\transport-runtime-3.1.9\AndroidManifest.xml:29:13-69
+430        </service>
+431
+432        <receiver
+432-->[com.google.android.datatransport:transport-runtime:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\5db4d5ceede3998bea4b7154c9f8989d\workspace\transformed\transport-runtime-3.1.9\AndroidManifest.xml:32:9-34:40
+433            android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver"
+433-->[com.google.android.datatransport:transport-runtime:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\5db4d5ceede3998bea4b7154c9f8989d\workspace\transformed\transport-runtime-3.1.9\AndroidManifest.xml:33:13-132
+434            android:exported="false" />
+434-->[com.google.android.datatransport:transport-runtime:3.1.9] C:\Users\Admin\.gradle\caches\9.3.1\transforms\5db4d5ceede3998bea4b7154c9f8989d\workspace\transformed\transport-runtime-3.1.9\AndroidManifest.xml:34:13-37
+435    </application>
+436
+437</manifest>

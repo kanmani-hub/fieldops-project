@@ -491,6 +491,9 @@ export default function CustomerNewRequestMarketplace({
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [submissionSuccess, setSubmissionSuccess] = useState<{ id: number } | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [suggestedTimeSlots, setSuggestedTimeSlots] = useState<string[]>([]);
+  const [availabilityModalOpen, setAvailabilityModalOpen] = useState(false);
+  const [customerSelectedAlternateSlot, setCustomerSelectedAlternateSlot] = useState(false);
 
   // Map Picker Modal State
   const [showMapModal, setShowMapModal] = useState<boolean>(false);
@@ -666,6 +669,27 @@ export default function CustomerNewRequestMarketplace({
   );
 
   // Counts are precomputed alongside issue availability to keep rendering cheap.
+  // Resolve a displayed taxonomy choice to the exact active catalogue row.
+  // The customer taxonomy can use friendlier labels than provider catalogue
+  // entries, so booking must submit the provider's canonical values.
+  const findTaxonomyOffering = (
+    sType: TaxonomyServiceType,
+    category: TaxonomyCategory,
+    issueName: string,
+  ): ServiceCatalogItem | undefined => {
+    const normIssue = normalize(issueName);
+    return catalogItems.find((item) => {
+      const itemIssue = normalize(item.issue || item.category || item.service_type);
+      const matchesIssue = normIssue.length > 0 && (
+        itemIssue === normIssue ||
+        itemIssue.includes(normIssue) ||
+        normIssue.includes(itemIssue)
+      );
+      return itemMatchesServiceType(item, sType) && itemMatchesCategory(item, category) && matchesIssue;
+    });
+  };
+
+  // Count each taxonomy issue once, even when several organizations offer it.
   const getActiveCountForCategory = (sType: TaxonomyServiceType, cat: TaxonomyCategory) =>
     catalogAvailability.categoryCounts.get(`${sType.id}|${cat.id}`) ?? 0;
 
@@ -948,17 +972,29 @@ export default function CustomerNewRequestMarketplace({
     setSubmitting(true);
     setSubmitError(null);
 
+    const selectedOffering = findTaxonomyOffering(
+      selectedServiceType,
+      selectedCategory,
+      selectedIssue,
+    );
+    if (!selectedOffering) {
+      setSubmitting(false);
+      setSubmitError("This service is no longer available. Refresh the catalogue and choose it again.");
+      return;
+    }
+
     const constructedDescription = `${selectedIssue} - ${selectedCategory.name} (${selectedServiceType.name} Service). ${additionalNotes.trim()}`.trim();
 
     const payload = {
-      service_type: selectedServiceType.name,
-      title: selectedCategory.name,
-      category: selectedCategory.name,
-      issue: selectedIssue,
+      service_type: selectedOffering.service_type,
+      title: selectedOffering.category,
+      category: selectedOffering.category,
+      issue: selectedOffering.issue,
       description: constructedDescription,
       priority: priority || "MEDIUM",
       preferred_visit_date: preferredDate || undefined,
       preferred_visit_time: preferredTimeSlot || undefined,
+      customer_selected_alternate_slot: customerSelectedAlternateSlot,
       contact_number: cleanedPhone,
       location: locationAddress.trim(),
       site_latitude: siteCoords.lat,
@@ -980,11 +1016,40 @@ export default function CustomerNewRequestMarketplace({
       });
     } catch (err: any) {
       console.error("Failed to create service request:", err);
-      const detail = err.response?.data?.detail;
+      const responseData = err?.response?.data ?? {};
+      const detail = responseData?.detail ?? responseData?.error ?? responseData;
+      const detailObject = detail && typeof detail === "object" && !Array.isArray(detail)
+        ? detail
+        : {};
+      const detailMessage = typeof detail === "string"
+        ? detail
+        : typeof detailObject.message === "string"
+          ? detailObject.message
+          : "";
+      const isAvailabilityConflict =
+        detailObject.code === "NO_TECHNICIAN_AVAILABLE_FOR_TIME" ||
+        (err?.response?.status === 409 && (
+          Array.isArray(detailObject.suggested_times) ||
+          Array.isArray(detailObject.suggestedTimes) ||
+          /all qualified technicians.*booked|no technicians? available.*(time|slot)/i.test(detailMessage)
+        ));
+
+      if (isAvailabilityConflict) {
+        setCustomerSelectedAlternateSlot(true);
+        const suggestions = detailObject.suggested_times ?? detailObject.suggestedTimes ?? responseData?.suggested_times;
+        setSuggestedTimeSlots(Array.isArray(suggestions) ? suggestions : []);
+        setAvailabilityModalOpen(true);
+        setSubmitting(false);
+        return;
+      }
+
+      const validationMessages = Array.isArray(detail)
+        ? detail.map((item: any) => item?.msg).filter(Boolean).join(" ")
+        : "";
       const errorMsg =
-        typeof detail === "string"
-          ? detail
-          : detail?.message ||
+        detailMessage ||
+        validationMessages ||
+        (typeof detailObject.message === "string" ? detailObject.message : "") ||
             "Failed to submit service request. Please check your inputs and try again.";
       setSubmitError(null);
       addToast({
@@ -3489,6 +3554,20 @@ export default function CustomerNewRequestMarketplace({
                 <span>Confirm Location</span>
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {availabilityModalOpen && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 10000, background: "rgba(15,23,42,.55)", display: "grid", placeItems: "center", padding: 20 }}>
+          <div role="dialog" aria-modal="true" aria-labelledby="availability-title" style={{ width: "min(520px, 100%)", background: "#fff", borderRadius: 18, padding: 26, boxShadow: "0 24px 70px rgba(0,0,0,.25)" }}>
+            <h2 id="availability-title" style={{ margin: "0 0 10px", color: "#0f172a", fontSize: 21 }}>Technicians are busy at this time</h2>
+            <p style={{ margin: "0 0 18px", color: "#475569", lineHeight: 1.5 }}>All qualified technicians have appointments within two hours of {preferredTimeSlot} on {preferredDate}. Choose one of the suggested times, then submit your request again. We’ll check availability before creating it.</p>
+            {suggestedTimeSlots.length > 0 ? <div style={{ display: "flex", flexWrap: "wrap", gap: 9 }}>
+              {suggestedTimeSlots.map((slot) => (
+                <button key={slot} type="button" onClick={() => { setPreferredTimeSlot(slot); setCustomerSelectedAlternateSlot(true); setSuggestedTimeSlots([]); setAvailabilityModalOpen(false); }} style={{ border: "1px solid #10b981", background: "#ecfdf5", color: "#065f46", borderRadius: 9, padding: "9px 13px", fontWeight: 700, cursor: "pointer" }}>{slot}</button>
+              ))}
+            </div> : <p style={{ color: "#b45309", margin: 0 }}>No alternative slots remain on this date. Please choose another date.</p>}
+            <button type="button" onClick={() => { setSuggestedTimeSlots([]); setAvailabilityModalOpen(false); }} style={{ marginTop: 20, border: 0, background: "transparent", color: "#64748b", fontWeight: 700, cursor: "pointer" }}>Keep choosing a time</button>
           </div>
         </div>
       )}

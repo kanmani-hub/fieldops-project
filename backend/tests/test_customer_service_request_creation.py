@@ -441,7 +441,7 @@ def test_customer_booking_rejects_service_not_offered_by_any_provider(
     assert db_session.query(ServiceRequest).count() == 0
 
 
-def test_customer_booking_rejects_planner_candidate_without_exact_catalog_offering(
+def test_customer_booking_keeps_catalog_provider_as_owner_and_dispatches_cross_org_candidate(
     db_session,
     monkeypatch,
 ):
@@ -480,17 +480,19 @@ def test_customer_booking_rejects_planner_candidate_without_exact_catalog_offeri
         },
     )
 
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(
-            customer_portal.create_service_request(
-                _payload(),
-                _request(),
-                BackgroundTasks(),
-                current_user=_customer(),
-                db=db_session,
-            )
+    background_tasks = BackgroundTasks()
+    response = asyncio.run(
+        customer_portal.create_service_request(
+            _payload(),
+            _request(),
+            background_tasks,
+            current_user=_customer(),
+            db=db_session,
         )
+    )
 
-    assert exc_info.value.status_code == 409
-    assert db_session.query(Job).count() == 0
-    assert db_session.query(ServiceRequest).count() == 0
+    job = db_session.query(Job).filter_by(id=response["created_job"]["id"]).one()
+    assert job.tenant_id == "provider-tenant"
+    dispatch_task = background_tasks.tasks[1]
+    assert dispatch_task.func.__name__ == "start_automatic_dispatch"
+    assert dispatch_task.args == (job.id, [candidate])

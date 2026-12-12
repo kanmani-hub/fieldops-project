@@ -27,11 +27,18 @@ import {
   KeyRound,
   CheckCircle,
   Smartphone,
+  User,
+  Phone,
+  MapPin,
+  Crosshair,
+  Search,
+  ArrowLeft,
 } from "lucide-react";
 
 import useAuthStore from "../store/authStore";
 import api from "../services/api";
 import logo from "../assets/logo.png";
+import LocationPickerMap from "../components/customer-tracking/LocationPickerMap";
 
 const styles = {
   page: {
@@ -417,6 +424,28 @@ export default function LoginPage({
    */
   const [loginLoading, setLoginLoading] = useState(false);
 
+  const [showCustomerRegistration, setShowCustomerRegistration] = useState(false);
+  const [customerName, setCustomerName] = useState("");
+  const [customerPhone, setCustomerPhone] = useState("");
+  const [customerEmail, setCustomerEmail] = useState("");
+  const [customerPassword, setCustomerPassword] = useState("");
+  const [customerPasswordConfirm, setCustomerPasswordConfirm] = useState("");
+  const [showCustomerPassword, setShowCustomerPassword] = useState(false);
+  const [showCustomerPasswordConfirm, setShowCustomerPasswordConfirm] = useState(false);
+  const [customerAddress, setCustomerAddress] = useState("");
+  const [customerCity, setCustomerCity] = useState("");
+  const [customerState, setCustomerState] = useState("");
+  const [customerPincode, setCustomerPincode] = useState("");
+  const [customerCoordinates, setCustomerCoordinates] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [locationQuery, setLocationQuery] = useState("");
+  const [locationOptions, setLocationOptions] = useState<Array<{ formatted_address: string; latitude: number; longitude: number; name?: string }>>([]);
+  const [locationLoading, setLocationLoading] = useState(false);
+  const [showMapPicker, setShowMapPicker] = useState(false);
+  const [mapLocationDraft, setMapLocationDraft] = useState<{ latitude: number; longitude: number; address?: string } | null>(null);
+  const [mapLocationError, setMapLocationError] = useState("");
+  const [registrationLoading, setRegistrationLoading] = useState(false);
+  const [registrationError, setRegistrationError] = useState("");
+
   const {
     authenticateWithTokens,
     error,
@@ -602,6 +631,145 @@ export default function LoginPage({
       }
     } finally {
       setLoginLoading(false);
+    }
+  };
+
+  const applyCustomerLocation = async (latitude: number, longitude: number, fallbackAddress?: string) => {
+    let place: any = {};
+    try {
+      const response = await api.get("/organizations/reverse-location", { params: { latitude, longitude } });
+      place = response.data || {};
+    } catch {
+      if (!fallbackAddress) throw new Error("Could not confirm that location. Search and choose an address instead.");
+    }
+    const resolvedAddress = place?.formatted_address || place?.address || fallbackAddress;
+    if (!resolvedAddress) throw new Error(place?.message || "Could not confirm that location. Search and choose an address instead.");
+    setCustomerCoordinates({ latitude, longitude });
+    setCustomerAddress(resolvedAddress);
+    setLocationQuery(resolvedAddress);
+    setCustomerCity(place.city || "");
+    setCustomerState(place.state || "");
+    setCustomerPincode((place.pincode || "").replace(/\D/g, "").slice(0, 6));
+    setLocationOptions([]);
+  };
+
+  const handleOpenMapPicker = () => {
+    setMapLocationDraft(customerCoordinates
+      ? { ...customerCoordinates, address: customerAddress || undefined }
+      : null);
+    setMapLocationError("");
+    setShowMapPicker(true);
+  };
+
+  const handleConfirmMapLocation = async () => {
+    if (!mapLocationDraft) {
+      setMapLocationError("Tap the map to choose a location first.");
+      return;
+    }
+    setLocationLoading(true);
+    setMapLocationError("");
+    try {
+      await applyCustomerLocation(
+        mapLocationDraft.latitude,
+        mapLocationDraft.longitude,
+        mapLocationDraft.address,
+      );
+      setShowMapPicker(false);
+    } catch (error: any) {
+      setMapLocationError(error?.message || "Could not confirm that map location.");
+    } finally {
+      setLocationLoading(false);
+    }
+  };
+
+  const handleUseCurrentLocation = () => {
+    setRegistrationError("");
+    if (!navigator.geolocation) {
+      setRegistrationError("Location access is not available in this browser. Search for your address instead.");
+      return;
+    }
+    setLocationLoading(true);
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        void applyCustomerLocation(position.coords.latitude, position.coords.longitude)
+          .catch((error: any) => setRegistrationError(error?.message || "Could not fetch your current location."))
+          .finally(() => setLocationLoading(false));
+      },
+      () => {
+        setLocationLoading(false);
+        setRegistrationError("Location permission was denied. Search for your address instead.");
+      },
+      { enableHighAccuracy: true, timeout: 15000 },
+    );
+  };
+
+  const handleSearchLocations = async () => {
+    const query = locationQuery.trim();
+    if (query.length < 2) {
+      setRegistrationError("Enter at least two characters to search for a location.");
+      return;
+    }
+    setLocationLoading(true);
+    setRegistrationError("");
+    try {
+      const response = await api.get("/organizations/location-search", { params: { q: query } });
+      setLocationOptions(response.data?.results || []);
+      if (!(response.data?.results || []).length) setRegistrationError("No matching places found. Try a nearby landmark or full address.");
+    } catch (error: any) {
+      setRegistrationError(error?.response?.data?.detail || "Could not search locations. Please try again.");
+    } finally {
+      setLocationLoading(false);
+    }
+  };
+
+  const handleCustomerRegistration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegistrationError("");
+    if (!customerName.trim() || !/^\d{10}$/.test(customerPhone.trim())) {
+      setRegistrationError("Enter your name and a valid 10-digit phone number.");
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail.trim())) {
+      setRegistrationError("Enter a valid email address.");
+      return;
+    }
+    if (customerPassword.length < 8 || !/[A-Z]/.test(customerPassword) || !/[a-z]/.test(customerPassword) || !/\d/.test(customerPassword) || !/[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>/?]/.test(customerPassword)) {
+      setRegistrationError("Use at least 8 characters, including uppercase, lowercase, a number, and a special character.");
+      return;
+    }
+    if (customerPassword !== customerPasswordConfirm) {
+      setRegistrationError("The passwords do not match.");
+      return;
+    }
+    if (!customerAddress.trim() || !customerCoordinates) {
+      setRegistrationError("Choose your service location using current location or Ola Maps search.");
+      return;
+    }
+    const [firstName, ...lastNameParts] = customerName.trim().split(/\s+/);
+    setRegistrationLoading(true);
+    try {
+      const response = await api.post("/auth/register", {
+        first_name: firstName,
+        last_name: lastNameParts.join(" "),
+        email: customerEmail.trim().toLowerCase(),
+        phone_number: customerPhone.trim(),
+        password: customerPassword,
+        address: customerAddress,
+        city: customerCity || null,
+        state: customerState || null,
+        pincode: customerPincode || null,
+        latitude: customerCoordinates.latitude,
+        longitude: customerCoordinates.longitude,
+      });
+      const data = response.data;
+      if (!data?.access_token || !data?.refresh_token || !data?.user) throw new Error("Registration succeeded but no sign-in session was returned.");
+      authenticateWithTokens(data.access_token, data.refresh_token, data.user);
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      const message = typeof detail === "string" ? detail : detail?.message || error?.message;
+      setRegistrationError(message || "Could not create your customer account.");
+    } finally {
+      setRegistrationLoading(false);
     }
   };
 
@@ -910,6 +1078,103 @@ export default function LoginPage({
   // =========================================================
   // FORGOT PASSWORD PAGE
   // =========================================================
+
+  if (showCustomerRegistration) {
+    const registrationField = (label: string, value: string, setValue: (value: string) => void, type = "text", icon: React.ReactNode = null, inputMode?: "text" | "email" | "tel" | "search", showPassword?: boolean, onTogglePassword?: () => void) => (
+      <div style={styles.fieldGroup}>
+        <label style={styles.label}>{label}</label>
+        <div style={styles.inputWrapper}>
+          {icon}
+          <input
+            required
+            type={showPassword === undefined ? type : showPassword ? "text" : "password"}
+            value={value}
+            onChange={(event) => setValue(event.target.value)}
+            inputMode={inputMode}
+            style={onTogglePassword ? { ...styles.input, paddingRight: 46 } : styles.input}
+            onFocus={(event) => Object.assign(event.currentTarget.style, styles.inputFocus)}
+            onBlur={(event) => Object.assign(event.currentTarget.style, styles.input)}
+          />
+          {onTogglePassword && <button type="button" onClick={onTogglePassword} aria-label={showPassword ? "Hide password" : "Show password"} title={showPassword ? "Hide password" : "Show password"} style={{ ...styles.togglePassword, right: 10 }}>{showPassword ? <EyeOff size={18} /> : <Eye size={18} />}</button>}
+        </div>
+      </div>
+    );
+
+    return (
+      <div style={styles.page}>
+        <div style={styles.bgPattern} />
+        <div style={{ ...styles.card, maxHeight: "calc(100vh - 32px)", overflowY: "auto", padding: "30px 32px" }}>
+          <button type="button" onClick={() => { setShowCustomerRegistration(false); setRegistrationError(""); }} style={{ background: "none", border: 0, color: "#86efac", cursor: "pointer", display: "flex", alignItems: "center", gap: 7, padding: 0, marginBottom: 18 }}>
+            <ArrowLeft size={16} /> Back to sign in
+          </button>
+          <div style={{ ...styles.logoSection, marginBottom: 22 }}>
+            <img src={logo} alt="FieldOps Commander" style={styles.logo} />
+            <h1 style={styles.title}>Create Customer Account</h1>
+            <p style={styles.subtitle}>Save your details and service location to get started.</p>
+          </div>
+          <form style={{ ...styles.form, gap: 14 }} onSubmit={handleCustomerRegistration}>
+            {registrationError && <div style={styles.error}><AlertCircle size={16} /><span>{registrationError}</span></div>}
+            {registrationField("Full name", customerName, setCustomerName, "text", <User size={17} style={styles.inputIcon} />)}
+            {registrationField("Phone number", customerPhone, (value) => setCustomerPhone(value.replace(/\D/g, "").slice(0, 10)), "tel", <Phone size={17} style={styles.inputIcon} />, "tel")}
+            {registrationField("Email address", customerEmail, setCustomerEmail, "email", <Mail size={17} style={styles.inputIcon} />, "email")}
+            {registrationField("Create password", customerPassword, setCustomerPassword, "password", <Lock size={17} style={styles.inputIcon} />, undefined, showCustomerPassword, () => setShowCustomerPassword((visible) => !visible))}
+            {registrationField("Confirm password", customerPasswordConfirm, setCustomerPasswordConfirm, "password", <Lock size={17} style={styles.inputIcon} />, undefined, showCustomerPasswordConfirm, () => setShowCustomerPasswordConfirm((visible) => !visible))}
+            <div style={{ borderTop: "1px solid rgba(34,197,94,0.18)", paddingTop: 14 }}>
+              <label style={styles.label}>Service location <span style={{ color: "#86efac" }}>*</span></label>
+              <p style={{ ...styles.subtitle, margin: "5px 0 10px", fontSize: 12 }}>Use your current location or search and choose a place with Ola Maps.</p>
+              <button type="button" disabled={locationLoading} onClick={handleUseCurrentLocation} style={{ ...styles.ssoButton, marginBottom: 10, opacity: locationLoading ? 0.65 : 1 }}>
+                <Crosshair size={17} /> {locationLoading ? "Finding location…" : "Use current location"}
+              </button>
+              <button type="button" onClick={handleOpenMapPicker} style={{ ...styles.ssoButton, marginBottom: 10 }}>
+                <MapPin size={17} /> Choose location on map
+              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ ...styles.inputWrapper, flex: 1 }}>
+                  <MapPin size={17} style={styles.inputIcon} />
+                  <input value={locationQuery} onChange={(event) => { setLocationQuery(event.target.value); setCustomerAddress(""); setCustomerCoordinates(null); }} placeholder="Search address or landmark" style={styles.input} />
+                </div>
+                <button type="button" disabled={locationLoading} onClick={() => void handleSearchLocations()} aria-label="Search locations" title="Search locations" style={{ ...styles.ssoButton, width: "auto", padding: "10px 14px" }}><Search size={17} /> Search</button>
+              </div>
+              {locationOptions.length > 0 && <>
+                <p style={{ ...styles.subtitle, margin: "9px 0 5px", fontSize: 12 }}>Choose your address from the results:</p>
+                <div style={{ border: "1px solid rgba(34,197,94,0.25)", borderRadius: 10, overflow: "hidden" }}>{locationOptions.map((place, index) => <button type="button" key={`${place.latitude}-${place.longitude}-${index}`} onClick={() => { setLocationLoading(true); void applyCustomerLocation(place.latitude, place.longitude, place.formatted_address || place.name).catch((error: any) => setRegistrationError(error?.message || "Could not select this location.")).finally(() => setLocationLoading(false)); }} style={{ display: "block", width: "100%", textAlign: "left", padding: "10px 12px", background: "rgba(10,26,18,0.8)", color: "#e8f5ee", border: 0, borderBottom: "1px solid rgba(34,197,94,0.12)", cursor: "pointer" }}>{place.formatted_address || place.name}</button>)}</div>
+              </>}
+              {customerAddress && <div role="status" style={{ marginTop: 9, color: "#86efac", fontSize: 12 }}>Selected location: {customerAddress}</div>}
+            </div>
+            <button type="submit" disabled={registrationLoading} style={{ ...styles.button, ...(registrationLoading ? styles.buttonDisabled : {}) }}>
+              {registrationLoading ? "Creating account…" : <>Create customer account <ArrowRight size={18} /></>}
+            </button>
+          </form>
+        </div>
+        {showMapPicker && <div role="dialog" aria-modal="true" aria-labelledby="customer-map-picker-title" style={{ position: "fixed", inset: 0, zIndex: 20, background: "rgba(2, 12, 7, 0.82)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ width: "min(900px, 100%)", maxHeight: "calc(100vh - 32px)", overflowY: "auto", background: "#0f2317", border: "1px solid rgba(34,197,94,0.28)", borderRadius: 18, padding: 18, boxShadow: "0 24px 80px rgba(0,0,0,0.55)" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 12 }}>
+              <div>
+                <h2 id="customer-map-picker-title" style={{ color: "#e8f5ee", fontSize: 18, margin: 0 }}>Choose your service location</h2>
+                <p style={{ ...styles.subtitle, margin: "5px 0 0", fontSize: 12 }}>Tap the map or move the pin, then confirm your selection.</p>
+              </div>
+              <button type="button" onClick={() => { setShowMapPicker(false); setMapLocationError(""); }} aria-label="Close map picker" style={{ background: "transparent", border: "1px solid rgba(34,197,94,0.3)", borderRadius: 8, color: "#86efac", padding: "7px 10px", cursor: "pointer" }}>Close</button>
+            </div>
+            <LocationPickerMap
+              latitude={mapLocationDraft?.latitude ?? null}
+              longitude={mapLocationDraft?.longitude ?? null}
+              onChange={(latitude, longitude, address) => {
+                setMapLocationDraft({ latitude, longitude, address });
+                setMapLocationError("");
+              }}
+            />
+            {mapLocationError && <div role="alert" style={{ ...styles.error, marginTop: 12 }}><AlertCircle size={16} /><span>{mapLocationError}</span></div>}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 14 }}>
+              <button type="button" onClick={() => { setShowMapPicker(false); setMapLocationError(""); }} style={{ ...styles.ssoButton, width: "auto", padding: "11px 16px" }}>Cancel</button>
+              <button type="button" disabled={locationLoading} onClick={() => void handleConfirmMapLocation()} style={{ ...styles.button, marginTop: 0, padding: "11px 16px", opacity: locationLoading ? 0.65 : 1 }}>
+                {locationLoading ? "Confirming…" : "Use this location"}
+              </button>
+            </div>
+          </div>
+        </div>}
+      </div>
+    );
+  }
 
   if (showForgotPassword) {
     return (
@@ -1774,6 +2039,26 @@ export default function LoginPage({
                   Sign in with Enterprise SSO
                 </>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => { setShowCustomerRegistration(true); setRegistrationError(""); }}
+              style={{
+                marginTop: "12px",
+                padding: "12px",
+                width: "100%",
+                background: "rgba(34, 197, 94, 0.08)",
+                border: "1px solid rgba(34, 197, 94, 0.3)",
+                borderRadius: "12px",
+                color: "#86efac",
+                fontSize: "14px",
+                fontWeight: 600,
+                cursor: "pointer",
+                fontFamily: "'Inter', sans-serif",
+              }}
+            >
+              New customer? Create account
             </button>
 
             {/* =================================================

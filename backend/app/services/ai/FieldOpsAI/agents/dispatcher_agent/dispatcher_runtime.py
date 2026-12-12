@@ -222,6 +222,9 @@ class DispatcherRuntime:
                 }
             job_state = self._job_to_state(job)
             previous = getattr(job, "dispatch_state", None) or {}
+            customer_selected_alternate_slot = bool(
+                previous.get("customer_selected_alternate_slot")
+            )
             # JobAssignment is authoritative for who has already received an
             # offer. A technician ID is only unique inside its organization.
             attempted_identities = {
@@ -240,13 +243,21 @@ class DispatcherRuntime:
             if previous.get("dispatch_attempt_id"):
                 dispatch_attempt_id = str(previous["dispatch_attempt_id"])
 
-        candidates = (
-            self._normalize_candidates(initial_candidates, excluded_identities=excluded_identities)
-            if initial_candidates is not None
-            else await self.request_planning(
-                job_id,
-                [self._identity_payload(item) for item in sorted(excluded_identities)],
-            )
+        # Always ask Planning for its complete current ranking. Some callers
+        # still pass a precomputed list that may contain only the first
+        # candidate (the legacy DispatcherGraph contract). Treat that list as
+        # supplemental input so it cannot silently turn a broadcast into a
+        # one-technician offer.
+        planned_candidates = await self.request_planning(
+            job_id,
+            [self._identity_payload(item) for item in sorted(excluded_identities)],
+        )
+        candidate_inputs = list(planned_candidates)
+        if initial_candidates is not None:
+            candidate_inputs.extend(initial_candidates)
+        candidates = self._normalize_candidates(
+            candidate_inputs,
+            excluded_identities=excluded_identities,
         )
         if not candidates:
             # Keep the previous ranked pool: Planning may now return no new
@@ -269,6 +280,7 @@ class DispatcherRuntime:
                 "offers_broadcast": True,
                 "dispatch_exhausted": True,
                 "next_action": "FORCE_ASSIGNMENT",
+                "customer_selected_alternate_slot": customer_selected_alternate_slot,
             }
 
             force_result = await self._try_force_assignment(job_id, exhausted)
@@ -293,9 +305,23 @@ class DispatcherRuntime:
             if identity is not None:
                 candidate_history[identity] = old_candidate
 
+        broadcast_started_at = datetime.now(timezone.utc).isoformat()
+        broadcast_batch_id = str(uuid.uuid4())
         state = {
             "job_id": job_id,
             "dispatch_attempt_id": dispatch_attempt_id,
+            "customer_selected_alternate_slot": customer_selected_alternate_slot,
+            "dispatch_mode": "BROADCAST_ALL_ELIGIBLE",
+            "broadcast_batch_id": broadcast_batch_id,
+            "broadcast_started_at": broadcast_started_at,
+            "broadcast_candidate_ids": [
+                self._identity_payload(identity)
+                for identity in (
+                    self._candidate_identity(candidate)
+                    for candidate in candidates
+                )
+                if identity is not None
+            ],
             "job": job_state,
             "all_candidates": list(candidate_history.values()),
             "candidates": candidates,
@@ -314,6 +340,14 @@ class DispatcherRuntime:
         prepared = dict(job_state)
         prepared["dispatch_attempt_id"] = dispatch_attempt_id
         prepared["_dispatch_state"] = DispatcherGraph._persistable_state(state)
+
+        logger.info(
+            "dispatch_broadcast_batch_start job_id=%s batch_id=%s mode=all_eligible candidate_count=%s candidates=%s",
+            job_id,
+            broadcast_batch_id,
+            len(candidates),
+            state["broadcast_candidate_ids"],
+        )
 
         # Do not limit this list: every eligible candidate is offered concurrently.
         outcomes = await asyncio.gather(
@@ -597,6 +631,13 @@ class DispatcherRuntime:
         Returns None when no candidate qualifies.
         """
 
+        if dispatch_state.get("customer_selected_alternate_slot"):
+            logger.info(
+                "force_assignment_skipped job_id=%s reason=customer_selected_alternate_slot",
+                job_id,
+            )
+            return None
+
         try:
             result = await asyncio.to_thread(
                 try_force_assign_job,
@@ -688,8 +729,31 @@ class DispatcherRuntime:
             if job is None:
                 raise ValueError(f"Job {job_id} not found")
 
+            service_request = (
+                db.query(models.ServiceRequest)
+                .filter(models.ServiceRequest.linked_job_id == job_id)
+                .first()
+            )
+            service_description = str(
+                getattr(service_request, "description", "") or ""
+            ).strip()
+            service_issue = (
+                service_description.split(" - ", 1)[0].strip()
+                if " - " in service_description
+                else service_description
+            )
+
             job_requirement = {
-                "service": getattr(job, "service_type", None),
+                # Replan through the exact marketplace offering filter used
+                # when this request was created. Eligible providers can have
+                # a different tenant_id from the job's original provider.
+                "requires_catalog_offering": service_request is not None,
+                "service": getattr(service_request, "service_type", None)
+                    or getattr(job, "service_type", None),
+                "service_type": getattr(service_request, "service_type", None)
+                    or getattr(job, "service_type", None),
+                "category": getattr(service_request, "title", None),
+                "issue": service_issue,
                 "required_skill": getattr(job, "required_skill", None),
                 "location": getattr(job, "location", None),
                 "priority": getattr(job, "priority", None),

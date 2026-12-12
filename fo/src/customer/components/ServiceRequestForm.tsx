@@ -54,6 +54,31 @@ function isPastTimeSlot(dateKey: string, timeKey: string): boolean {
   return slot.getTime() <= Date.now();
 }
 
+function suggestedTimeKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const match = value.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?$/i);
+  if (!match) return null;
+  let hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (minutes > 59) return null;
+  if (match[3]) {
+    if (hours < 1 || hours > 12) return null;
+    hours = (hours % 12) + (match[3].toUpperCase() === "PM" ? 12 : 0);
+  }
+  if (hours > 23) return null;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:00`;
+}
+
+function availabilitySuggestions(error: unknown, times: { key: string }[]): string[] {
+  const candidate = error as { response?: { status?: number; data?: Record<string, unknown> }; status?: number; data?: Record<string, unknown> };
+  const body = candidate?.response?.data ?? candidate?.data ?? {};
+  const detail = body.detail && typeof body.detail === "object" ? body.detail as Record<string, unknown> : body;
+  const raw = detail.suggested_times ?? detail.suggestedTimes;
+  if (!Array.isArray(raw)) return [];
+  const allowed = new Set(times.map(({ key }) => key));
+  return [...new Set(raw.map(suggestedTimeKey).filter((key): key is string => Boolean(key && allowed.has(key))))];
+}
+
 function matchesHomeCategory(
   item: ServiceCatalogItem,
   homeCategory: string,
@@ -213,6 +238,8 @@ export default function ServiceRequestForm({ requestId }: { requestId?: number }
   // advances it to tomorrow only when today has no slot meeting the 3h lead.
   const [preferredDate, setPreferredDate] = useState(() => localDateKey(new Date()));
   const [preferredTime, setPreferredTime] = useState("");
+  const [suggestedTimeSlots, setSuggestedTimeSlots] = useState<string[]>([]);
+  const [customerSelectedAlternateSlot, setCustomerSelectedAlternateSlot] = useState(false);
   const [location, setLocation] = useState("");
   const [contactNumber, setContactNumber] = useState("");
   const [latitude, setLatitude] = useState("");
@@ -788,12 +815,21 @@ const selectedTaxonomy = homeTaxonomy || availableTaxonomies.find((type) =>
           site_latitude: latitude ? Number(latitude) : null,
           site_longitude: longitude ? Number(longitude) : null,
           preferred_service_time: preferredTime,
+          customer_selected_alternate_slot: customerSelectedAlternateSlot,
         };
         result = await customerApi.createRequest(payload);
         const detailId = result.id;
         Alert.alert("Booking request submitted", "Your service request has been sent to FieldOps.", [{ text: "View request", onPress: () => router.replace({ pathname: "/customer/requests/[requestId]", params: { requestId: String(detailId) } }) }]);
       }
-    } catch (e) { setError(getApiErrorMessage(e, "Could not save this service request.")); }
+    } catch (e) {
+      const suggestions = !editing ? availabilitySuggestions(e, availableTimes) : [];
+      if (suggestions.length) {
+        setCustomerSelectedAlternateSlot(true);
+        setSuggestedTimeSlots(suggestions);
+        setStep(2);
+        setError("That time is unavailable. Choose another suggested time, then review and submit your request again.");
+      } else setError(getApiErrorMessage(e, "Could not save this service request."));
+    }
     finally { setSaving(false); }
   };
 
@@ -880,6 +916,7 @@ const selectedTaxonomy = homeTaxonomy || availableTaxonomies.find((type) =>
               disabled={closed}
               onPress={() => {
                 setPreferredDate(date.key);
+                setSuggestedTimeSlots([]);
                 setPreferredTime("");
                 setError("");
               }}
@@ -924,6 +961,7 @@ const selectedTaxonomy = homeTaxonomy || availableTaxonomies.find((type) =>
                     disabled={disabled}
                     onPress={() => {
                       setPreferredTime(slot.key);
+                      setSuggestedTimeSlots([]);
                       setError("");
                     }}
                     style={{ width: "31%", minHeight: 40, alignItems: "center", justifyContent: "center", paddingHorizontal: 5, paddingVertical: 8, borderRadius: 10, borderWidth: 1, borderColor: selected ? colors.brand : colors.border, backgroundColor: selected ? colors.brand : disabled ? "#F0F2F1" : "#FFFFFF", opacity: disabled ? 0.45 : 1 }}
@@ -990,6 +1028,7 @@ const selectedTaxonomy = homeTaxonomy || availableTaxonomies.find((type) =>
         </View>
 
         {error ? <Card style={{ backgroundColor: colors.dangerSoft, borderColor: "#F1C4C0", padding: 12 }}><View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}><Ionicons name="alert-circle-outline" size={20} color={colors.danger} /><Text style={{ color: colors.danger, fontSize: 13, lineHeight: 19, flex: 1 }}>{error}</Text></View></Card> : null}
+        {!editing && step === 2 && suggestedTimeSlots.length ? <Card style={{ gap: 10, backgroundColor: colors.brandSoft, borderColor: colors.brandMid }}><Text style={{ color: colors.text, fontSize: 14, fontWeight: "900" }}>Choose another time</Text><Text style={{ color: colors.muted, fontSize: 12, lineHeight: 18 }}>These times are available for your request. Select one, then review and submit again.</Text><View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>{suggestedTimeSlots.map((key) => { const label = availableTimes.find((slot) => slot.key === key)?.label || key; const selected = preferredTime === key; return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected }} onPress={() => { setPreferredTime(key); setCustomerSelectedAlternateSlot(true); setSuggestedTimeSlots([]); setError(""); }} style={{ paddingHorizontal: 13, paddingVertical: 10, borderRadius: 12, borderWidth: 1, borderColor: selected ? colors.brand : colors.border, backgroundColor: selected ? colors.brand : "#FFFFFF" }}><Text style={{ color: selected ? "#FFFFFF" : colors.text, fontSize: 13, fontWeight: "800" }}>{label}</Text></Pressable>; })}</View></Card> : null}
 
         {step === 1 ? <>
           <Card style={{ gap: 16 }}>

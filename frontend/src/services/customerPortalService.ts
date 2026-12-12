@@ -11,12 +11,15 @@ import api from "./api";
 export interface CustomerProfile {
   id: string;
   user_id: string;
+  tenant_id: string | null;
   full_name: string;
   mobile_number: string;
   address: string | null;
   city: string | null;
   state: string | null;
   pincode: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   company_name: string | null;
   profile_completed: boolean;
   email: string | null;
@@ -31,6 +34,8 @@ export interface CustomerProfilePayload {
   city?: string | null;
   state?: string | null;
   pincode?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   company_name?: string | null;
 }
 
