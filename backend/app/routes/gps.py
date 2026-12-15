@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import msgpack
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -2746,6 +2746,30 @@ async def update_technician_availability_location(
 # GPS Processing Queue Management (Story: Create GPS processing queue)
 # ---------------------------------------------------------------------------
 
+from app.services.eta_service import ETAService
+from app.services.google_maps_client import (
+    DEFAULT_TRAFFIC_ETA_CONFIG,
+    GoogleMapsClient,
+    MapsAPIException,
+    calculate_travel_time,
+    configure_google_maps_api,
+    get_distance_calculation_config,
+    get_distance_calculation_status,
+    get_geocoding_config,
+    get_geocoding_status,
+    get_google_maps_config,
+    get_google_maps_status,
+    get_reverse_geocoding_config,
+    get_reverse_geocoding_status,
+    get_technician_route_display_config,
+    get_technician_route_display_status,
+    get_traffic_eta_config,
+    get_traffic_eta_status,
+    get_travel_time_config,
+    get_travel_time_status,
+    persist_job_geocoded_coordinates,
+    validate_traffic_model,
+)
 from app.celery_app import (
     GPS_QUEUE,
     GPS_ROUTING_KEY,
@@ -2764,4 +2788,708 @@ from app.celery_app import (
 def get_gps_queue_status_route() -> dict[str, str]:
     """Return the configuration of the dedicated GPS processing queue."""
     return get_gps_processing_queue_config()
+
+
+# ---------------------------------------------------------------------------
+# Google Maps API Configuration Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/maps/status",
+    summary="Get Google Maps API Status",
+    description="Returns canonical status contract for Configure Google Maps API.",
+)
+def get_google_maps_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Configure Google Maps API."""
+    _ = authorization
+    return get_google_maps_status()
+
+
+@router.get(
+    "/maps/config",
+    summary="Get Google Maps API Configuration",
+    description="Returns redacted Google Maps API runtime settings and masked credential state.",
+)
+def get_google_maps_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return redacted Google Maps configuration bound to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    try:
+        return get_google_maps_config(
+            tenant_id=current_user.tenant_id,
+            correlation_id=correlation_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/maps/configure",
+    summary="Configure & Verify Google Maps API",
+    description="Validates environment-supplied GOOGLE_MAPS_API_KEY and bounded runtime settings safely.",
+)
+def configure_google_maps_route(
+    payload: Optional[dict] = None,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Validate Google Maps runtime configuration and credentials without exposing secrets."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    body = payload or {}
+    if body.get("tenant_id") is not None and str(body.get("tenant_id")).strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    try:
+        return configure_google_maps_api(
+            tenant_id=current_user.tenant_id,
+            entity_id=body.get("entity_id"),
+            correlation_id=correlation_id or body.get("correlation_id"),
+            strict=bool(body.get("strict", False)),
+            run_checks=True,
+        )
+    except MapsAPIException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"status_code": exc.status_code, "message": exc.message},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Geocoding Endpoints
+# ---------------------------------------------------------------------------
+
+
+class GeocodeAddressRequest(BaseModel):
+    address: str
+    region: Optional[str] = None
+    allow_ambiguous: bool = False
+    job_id: Optional[int] = None
+    persist: bool = False
+
+
+def _map_geocode_exception(exc: MapsAPIException) -> HTTPException:
+    code = str(exc.status_code or "").upper()
+    if code == "INVALID_REQUEST":
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+        )
+    if code in {"MAPS_QUOTA", "OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"}:
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+        )
+    if code == "MAPS_TIMEOUT":
+        return HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+        )
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"provider": "Google Maps", "status_code": exc.status_code, "message": exc.message},
+    )
+
+
+@router.get(
+    "/geocode/status",
+    summary="Get Geocoding Support Status",
+    description="Returns canonical status contract for Add geocoding support.",
+)
+def get_gps_geocode_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Add geocoding support."""
+    _ = authorization
+    return get_geocoding_status()
+
+
+@router.get(
+    "/geocode/config",
+    summary="Get Geocoding Runtime Configuration",
+    description="Returns geocoding runtime settings and credential state safely.",
+)
+def get_gps_geocode_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return geocoding configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_geocoding_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/geocode",
+    summary="Geocode Street Address",
+    description="Converts a validated street address to latitude/longitude via Google Maps.",
+)
+async def post_gps_geocode_route(
+    payload: GeocodeAddressRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Geocode an address with bounded timeout and optional authoritative Job persistence."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=str(payload.job_id) if payload.job_id is not None else None,
+        correlation_id=correlation_id,
+    )
+    try:
+        result = await client.geocode_address(
+            payload.address,
+            region=payload.region,
+            allow_ambiguous=payload.allow_ambiguous,
+            tenant_id=current_user.tenant_id,
+            entity_id=str(payload.job_id) if payload.job_id is not None else None,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+    persisted_info = None
+    if payload.persist and payload.job_id is not None and result.get("resolution_status") == "RESOLVED":
+        try:
+            persisted_info = persist_job_geocoded_coordinates(
+                db,
+                job_id=payload.job_id,
+                tenant_id=current_user.tenant_id,
+                geocode_result=result,
+                actor_id=str(current_user.user_id),
+                correlation_id=result.get("correlation_id"),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+
+    return {
+        **result,
+        "persisted": bool(persisted_info and persisted_info.get("persisted")),
+        "job_location": persisted_info,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Reverse Geocoding Endpoints
+# ---------------------------------------------------------------------------
+
+
+class ReverseGeocodeRequest(BaseModel):
+    latitude: float
+    longitude: float
+    language: Optional[str] = None
+    audience: str = "internal"
+    include_street: bool = False
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/reverse-geocode/status",
+    summary="Get Reverse Geocoding Support Status",
+    description="Returns canonical status contract for Add reverse geocoding support.",
+)
+def get_gps_reverse_geocode_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Add reverse geocoding support."""
+    _ = authorization
+    return get_reverse_geocoding_status()
+
+
+@router.get(
+    "/reverse-geocode/config",
+    summary="Get Reverse Geocoding Runtime Configuration",
+    description="Returns reverse geocoding settings and address presentation rules safely.",
+)
+def get_gps_reverse_geocode_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return reverse geocoding configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_reverse_geocoding_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/reverse-geocode",
+    summary="Reverse Geocode Coordinates",
+    description="Converts validated coordinates into a normalized address without leaking secrets or internal coordinates to customer views.",
+)
+async def post_gps_reverse_geocode_route(
+    payload: ReverseGeocodeRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    redis_client=Depends(get_redis_client),
+):
+    """Reverse geocode coordinates with strict separation of internal coordinates and customer presentation."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    audience = str(payload.audience or "internal").strip().lower()
+    if audience not in {"internal", "customer"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="audience must be 'internal' or 'customer'",
+        )
+
+    customer_facing = audience == "customer"
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.entity_id,
+        correlation_id=correlation_id,
+    )
+    try:
+        return await client.reverse_geocode(
+            payload.latitude,
+            payload.longitude,
+            language=payload.language,
+            include_street=payload.include_street,
+            customer_facing=customer_facing,
+            tenant_id=current_user.tenant_id,
+            entity_id=payload.entity_id,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Distance Calculation Endpoints
+# ---------------------------------------------------------------------------
+
+
+class CalculateDistanceRequest(BaseModel):
+    origin_lat: float
+    origin_lng: float
+    dest_lat: float
+    dest_lng: float
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/distance/status",
+    summary="Get Distance Calculation Status",
+    description="Returns canonical status contract for Calculate distance between locations.",
+)
+def get_gps_distance_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Calculate distance between locations."""
+    _ = authorization
+    return get_distance_calculation_status()
+
+
+@router.get(
+    "/distance/config",
+    summary="Get Distance Calculation Configuration",
+    description="Returns runtime configuration, caching, and Haversine fallback rules safely.",
+)
+def get_gps_distance_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return distance calculation configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_distance_calculation_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/distance",
+    summary="Calculate Distance Between Locations",
+    description="Calculates distance in km using Google Maps Distance Matrix with Redis cache, rate limiting, and Haversine fallback.",
+)
+async def post_gps_distance_route(
+    payload: CalculateDistanceRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    redis_client=Depends(get_redis_client),
+):
+    """Calculate distance between two validated coordinate pairs in km."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.entity_id,
+        correlation_id=correlation_id,
+    )
+    try:
+        return await client.calculate_distance_with_metadata(
+            {"lat": payload.origin_lat, "lng": payload.origin_lng},
+            {"lat": payload.dest_lat, "lng": payload.dest_lng},
+            tenant_id=current_user.tenant_id,
+            entity_id=payload.entity_id,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Travel Time Calculation Endpoints
+# ---------------------------------------------------------------------------
+
+
+class CalculateTravelTimeRequest(BaseModel):
+    origin_lat: float
+    origin_lng: float
+    dest_lat: float
+    dest_lng: float
+    allow_fallback: bool = True
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/travel-time/status",
+    summary="Get Travel Time Calculation Status",
+    description="Returns canonical status contract for Calculate travel time.",
+)
+def get_gps_travel_time_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Calculate travel time."""
+    _ = authorization
+    return get_travel_time_status()
+
+
+@router.get(
+    "/travel-time/config",
+    summary="Get Travel Time Calculation Configuration",
+    description="Returns runtime configuration and fallback rules for travel time calculation.",
+)
+def get_gps_travel_time_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return travel time calculation configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_travel_time_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/travel-time",
+    summary="Calculate Travel Time",
+    description="Calculates route travel duration in minutes with cache and safe fallback estimation.",
+)
+async def post_gps_travel_time_route(
+    payload: CalculateTravelTimeRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    redis_client=Depends(get_redis_client),
+):
+    """Calculate travel time between two validated coordinate pairs in minutes."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.entity_id,
+        correlation_id=correlation_id,
+    )
+    try:
+        return await client.calculate_travel_time(
+            {"lat": payload.origin_lat, "lng": payload.origin_lng},
+            {"lat": payload.dest_lat, "lng": payload.dest_lng},
+            allow_fallback=payload.allow_fallback,
+            tenant_id=current_user.tenant_id,
+            entity_id=payload.entity_id,
+            correlation_id=correlation_id,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Traffic-Based ETA Endpoints
+# ---------------------------------------------------------------------------
+
+
+class TrafficBasedETARequest(BaseModel):
+    technician_id: Optional[str] = None
+    job_id: Optional[int] = None
+    origin_lat: Optional[float] = None
+    origin_lng: Optional[float] = None
+    dest_lat: Optional[float] = None
+    dest_lng: Optional[float] = None
+    traffic_model: str = "best_guess"
+    departure_time: str = "now"
+    allow_fallback: bool = True
+    entity_id: Optional[str] = None
+
+
+@router.get(
+    "/eta/traffic/status",
+    summary="Get Traffic-Based ETA Status",
+    description="Returns canonical status contract for Add traffic-based ETA.",
+)
+def get_gps_traffic_eta_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict[str, str]:
+    """Return canonical status contract for Add traffic-based ETA."""
+    _ = authorization
+    return get_traffic_eta_status()
+
+
+@router.get(
+    "/eta/traffic/config",
+    summary="Get Traffic-Based ETA Configuration",
+    description="Returns runtime configuration, supported traffic models, and FallbackETAService rules.",
+)
+def get_gps_traffic_eta_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return traffic-based ETA configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_traffic_eta_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/eta/traffic",
+    summary="Calculate Traffic-Based ETA",
+    description="Calculates traffic-aware ETA and delay metadata for dispatch/tracking with FallbackETAService fallback.",
+)
+async def post_gps_traffic_eta_route(
+    payload: TrafficBasedETARequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Calculate traffic-based ETA either for a dispatch job/technician or explicit coordinate pair."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    try:
+        normalized_model = validate_traffic_model(payload.traffic_model)
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
+
+    resolved_entity = payload.entity_id or (str(payload.job_id) if payload.job_id is not None else None)
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=resolved_entity,
+        correlation_id=correlation_id,
+    )
+
+    if payload.technician_id is not None and payload.job_id is not None:
+        eta_service = ETAService(db, redis_client, maps_client=client)
+        return await eta_service.calculate_traffic_based_eta(
+            technician_id=payload.technician_id,
+            job_id=payload.job_id,
+            traffic_model=normalized_model,
+            tenant_id=current_user.tenant_id,
+            allow_fallback=payload.allow_fallback,
+            correlation_id=correlation_id,
+        )
+
+    if (
+        payload.origin_lat is not None
+        and payload.origin_lng is not None
+        and payload.dest_lat is not None
+        and payload.dest_lng is not None
+    ):
+        try:
+            return await client.calculate_traffic_based_eta(
+                {"lat": payload.origin_lat, "lng": payload.origin_lng},
+                {"lat": payload.dest_lat, "lng": payload.dest_lng},
+                traffic_model=normalized_model,
+                departure_time=payload.departure_time,
+                allow_fallback=payload.allow_fallback,
+                tenant_id=current_user.tenant_id,
+                entity_id=resolved_entity,
+                correlation_id=correlation_id,
+            )
+        except MapsAPIException as exc:
+            raise _map_geocode_exception(exc) from exc
+
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail="Provide either (technician_id, job_id) or (origin_lat, origin_lng, dest_lat, dest_lng).",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Technician Route Display Endpoints (/api/v1/gps/route-display/*)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/route-display/status",
+    summary="Get GPS Technician Route Display Status",
+    description="Returns canonical status contract for Add technician route display.",
+)
+def get_gps_route_display_status_route(
+    authorization: str = Depends(verify_jwt_token),
+) -> dict:
+    """Return canonical contract for Add technician route display."""
+    _ = authorization
+    return get_technician_route_display_status()
+
+
+@router.get(
+    "/route-display/config",
+    summary="Get GPS Technician Route Display Configuration",
+    description="Returns runtime configuration and degraded visibility rules for technician route display.",
+)
+def get_gps_route_display_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return tenant-scoped configuration for technician route display."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_technician_route_display_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.get(
+    "/route-display/{technician_id}",
+    summary="Get Technician Route Display Data via GPS Boundary",
+    description="Exposes authorized current_location, job_site, eta, and route_status for tracking UI.",
+)
+async def get_gps_technician_route_display_route(
+    technician_id: str,
+    job_id: Optional[int] = None,
+    traffic_model: str = "best_guess",
+    allow_fallback: bool = True,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Expose technician route display payload with authorization and degraded fallback visibility."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if resolved_tenant_hdr is not None and resolved_tenant_hdr.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    actor_role_obj = getattr(current_user, "role", None)
+    actor_role = getattr(actor_role_obj, "value", actor_role_obj) if actor_role_obj is not None else "dispatcher"
+
+    client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=str(job_id) if job_id is not None else technician_id,
+        correlation_id=resolved_corr,
+    )
+    service = ETAService(db, redis_client, maps_client=client)
+    try:
+        return await service.get_technician_route_display(
+            technician_id=technician_id,
+            job_id=job_id,
+            allow_fallback=allow_fallback,
+            traffic_model=traffic_model,
+            tenant_id=current_user.tenant_id,
+            actor_user_id=getattr(current_user, "user_id", None),
+            actor_role=str(actor_role),
+            correlation_id=resolved_corr,
+        )
+    except MapsAPIException as exc:
+        raise _map_geocode_exception(exc) from exc
 

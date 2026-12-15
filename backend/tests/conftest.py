@@ -737,3 +737,48 @@ def protected_job(db_session):
     db_session.refresh(job)
 
     return job
+
+
+@pytest.fixture
+def mock_fcm_provider(monkeypatch):
+    """Deterministic FCM/Expo test provider double gated behind explicit test config."""
+    monkeypatch.setenv("FIELDOPS_USE_MOCK_PROVIDERS", "true")
+    from app.services.mock_providers import MockFCMProvider
+
+    return MockFCMProvider(explicit_test_config=True)
+
+
+@pytest.fixture
+def mock_twilio_provider(monkeypatch):
+    """Deterministic Twilio SMS test provider double gated behind explicit test config."""
+    monkeypatch.setenv("FIELDOPS_USE_MOCK_PROVIDERS", "true")
+    from app.services.mock_providers import MockTwilioProvider
+
+    return MockTwilioProvider(explicit_test_config=True)
+
+
+@pytest.fixture
+def mock_sendgrid_provider(monkeypatch):
+    """Deterministic SendGrid email test provider double gated behind explicit test config."""
+    monkeypatch.setenv("FIELDOPS_USE_MOCK_PROVIDERS", "true")
+    from app.services.mock_providers import MockSendGridProvider
+
+    return MockSendGridProvider(explicit_test_config=True)
+
+
+@pytest.fixture
+def mock_google_maps_provider(monkeypatch):
+    """Deterministic Google Maps test provider double gated behind explicit test config."""
+    monkeypatch.setenv("FIELDOPS_USE_MOCK_PROVIDERS", "true")
+    from app.services.mock_providers import MockGoogleMapsProvider
+
+    return MockGoogleMapsProvider(explicit_test_config=True)
+
+
+@pytest.fixture
+def mock_providers(monkeypatch):
+    """Coordinated suite of deterministic mock providers for FCM, Twilio, SendGrid, and GoogleMaps."""
+    monkeypatch.setenv("FIELDOPS_USE_MOCK_PROVIDERS", "true")
+    from app.services.mock_providers import create_mock_providers
+
+    return create_mock_providers(explicit_test_config=True)

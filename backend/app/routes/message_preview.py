@@ -25,6 +25,14 @@ from ..services.ai.FieldOpsAI.services.message_preview import (
 from ..services.ai.FieldOpsAI.schemas.communication import (
     CommunicationContext,
 )
+from ..services.ai.FieldOpsAI.schemas.communication_configuration import (
+    CommunicationMessageCategory,
+)
+from ..services.notification_services import (
+    add_notification_templates,
+    get_notification_templates_config,
+    get_notification_templates_status,
+)
 
 
 router = APIRouter(
@@ -56,6 +64,21 @@ class EditRequest(BaseModel):
     """Operator edits to an existing message preview."""
 
     edited_messages: dict[str, str]
+
+
+class ValidatedTemplateRequest(BaseModel):
+    """Request to validate and preview a reusable notification template."""
+
+    template_id: str = Field(min_length=1)
+    channel: str = Field(min_length=1)
+    context: dict[str, Any] = Field(default_factory=dict)
+    locale: str = "en"
+    job_id: str | None = None
+    recipient_id: str | None = None
+    correlation_id: str | None = None
+    custom_title: str | None = None
+    custom_body: str | None = None
+    category: CommunicationMessageCategory = CommunicationMessageCategory.STANDARD
 
 
 # ==========================================================
@@ -224,6 +247,76 @@ def create_message_preview(
     _store_preview_service(preview_service)
 
     return _serialize_preview(result)
+
+
+# ==========================================================
+# Validated Notification Templates
+# ==========================================================
+
+
+@router.get("/templates/status")
+def get_message_templates_status_endpoint(
+    current_user=Depends(get_current_user),
+):
+    """Return canonical status contract for Add notification templates."""
+    _ = current_user
+    return get_notification_templates_status()
+
+
+@router.get("/templates/config")
+def get_message_templates_config_endpoint(
+    current_user=Depends(get_current_user),
+):
+    """Return reusable template catalog, supported variables, and channel constraints."""
+    _ = current_user
+    return get_notification_templates_config()
+
+
+@router.post("/templates/preview")
+def preview_validated_template_endpoint(
+    payload: ValidatedTemplateRequest,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Validate and render a reusable customer or technician notification template
+    for preview without triggering provider delivery.
+    """
+    try:
+        return add_notification_templates(
+            db=db,
+            template_id=payload.template_id,
+            channel=payload.channel,
+            tenant_id=str(current_user.tenant_id),
+            recipient_id=payload.recipient_id,
+            job_id=payload.job_id,
+            correlation_id=payload.correlation_id,
+            context=payload.context,
+            locale=payload.locale,
+            category=payload.category,
+            custom_title=payload.custom_title,
+            custom_body=payload.custom_body,
+            run_checks=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post("/templates/validate")
+def validate_notification_template_endpoint(
+    payload: ValidatedTemplateRequest,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Validate reusable template variables, channel limits, and communication policy."""
+    return preview_validated_template_endpoint(
+        payload=payload,
+        current_user=current_user,
+        db=db,
+    )
 
 
 # ==========================================================

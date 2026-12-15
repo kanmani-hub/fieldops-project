@@ -3,11 +3,19 @@ from sqlalchemy.orm import Session
 from datetime import datetime, timezone
 import logging
 
+from app.auth.dependencies import AuthenticatedUser, require_permission
+from app.auth.rbac import Permission
 from app.database import get_db
 from app.models import DispatcherAlert
+from app.redis_client import get_redis_client
 from app.sentiment.audit import SentimentAuditLogger
 from app.schemas import AlertAcknowledgeRequest, DispatcherAlertResponse
 from app.routes.dispatch import verify_jwt_token
+from app.services.integration_alerts import (
+    evaluate_integration_alert_thresholds,
+    get_integration_failure_alerts_config,
+    get_integration_failure_alerts_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +23,50 @@ router = APIRouter(
     prefix="/alerts",
     tags=["Alerts"]
 )
+
+
+@router.get("/integrations/status")
+def get_alerts_integration_status_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+) -> dict:
+    """Return canonical integration failure alerting contract."""
+    _ = current_user
+    return get_integration_failure_alerts_status()
+
+
+@router.get("/integrations/config")
+def get_alerts_integration_config_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+) -> dict:
+    """Return integration failure alert thresholds and channels."""
+    return get_integration_failure_alerts_config(tenant_id=current_user.tenant_id)
+
+
+@router.post("/integrations/evaluate")
+def post_alerts_integration_evaluate_route(
+    provider: str | None = None,
+    operation: str | None = None,
+    correlation_id: str | None = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: str | None = Header(None, alias="X-Tenant-ID"),
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+    redis_client=Depends(get_redis_client),
+) -> dict:
+    """Evaluate integration metrics and persist/route grouped operational alerts."""
+    if (
+        isinstance(x_tenant_id, str)
+        and not getattr(current_user, "is_super_admin", False)
+        and x_tenant_id.strip() != current_user.tenant_id
+    ):
+        raise HTTPException(status_code=403, detail="Tenant access denied")
+    return evaluate_integration_alert_thresholds(
+        redis_client=redis_client,
+        db=db,
+        provider=provider,
+        operation=operation,
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id if isinstance(correlation_id, str) else None,
+    )
 
 @router.post("/{alert_id}/acknowledge")
 def acknowledge_alert(

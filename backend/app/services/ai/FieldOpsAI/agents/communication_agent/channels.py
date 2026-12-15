@@ -149,7 +149,7 @@ def claim_delivery(
                 "error_message": None,
                 "updated_at": func.now(),
             },
-            where=NotificationChannelDelivery.status.in_(("failed", "pending")),
+            where=NotificationChannelDelivery.status.in_(("failed", "pending", "retrying")),
         )
         .returning(NotificationChannelDelivery.id)
     )
@@ -209,7 +209,7 @@ def begin_delivery_attempt(db: Session, delivery_id: int) -> bool:
         update(NotificationChannelDelivery)
         .where(
             NotificationChannelDelivery.id == delivery_id,
-            NotificationChannelDelivery.status.in_(("queued", "failed", "pending")),
+            NotificationChannelDelivery.status.in_(("queued", "failed", "pending", "retrying")),
         )
         .values(
             status="sending",

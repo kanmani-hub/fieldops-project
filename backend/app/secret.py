@@ -225,6 +225,13 @@ def validate_runtime_secrets(
     """Fail startup for unsafe configured secrets and production JWT settings."""
     source = os.environ if env is None else env
     prod = is_production(source)
+    if prod and str(source.get("FIELDOPS_USE_MOCK_PROVIDERS", "") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        raise RuntimeError("FIELDOPS_USE_MOCK_PROVIDERS must not be enabled in production")
     validate_secret(
         "JWT_SECRET",
         source.get("JWT_SECRET"),

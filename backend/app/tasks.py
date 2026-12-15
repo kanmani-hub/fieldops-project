@@ -4861,6 +4861,489 @@ TestConcurrentConnectionsTask = test_concurrent_connections_task
 Test_concurrent_connections_task = test_concurrent_connections_task
 
 
+# ---------------------------------------------------------------------------
+# Notification Services: Verify FCM Integration Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.verify_fcm_integration_task",
+)
+def verify_fcm_integration_task(
+    tenant_id: Optional[str] = None,
+    tech_id: Optional[str] = None,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task to verify FCM push integration and configuration."""
+    from app.services.fcm import verify_fcm_integration
+    return verify_fcm_integration(
+        tenant_id=tenant_id,
+        tech_id=tech_id,
+        title=title,
+        body=body,
+        run_checks=run_checks,
+    )
+
+
+from app.services.fcm import (
+    DEFAULT_FCM_VERIFICATION_CONFIG,
+    verify_fcm_integration,
+    get_fcm_verification_config,
+    get_fcm_verification_status,
+    VerifyFCMIntegration,
+    Verify_fcm_integration,
+)
+
+VerifyFCMIntegrationTask = verify_fcm_integration_task
+Verify_fcm_integration_task = verify_fcm_integration_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Verify Twilio SMS Integration Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.verify_twilio_sms_integration_task",
+)
+def verify_twilio_sms_integration_task(
+    phone_number: Optional[str] = None,
+    body: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task to verify Twilio SMS integration and configuration."""
+    from app.services.sms.twilio_service import verify_twilio_sms_integration
+    return verify_twilio_sms_integration(
+        phone_number=phone_number,
+        body=body,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.sms.twilio_service import (
+    DEFAULT_TWILIO_SMS_VERIFICATION_CONFIG,
+    verify_twilio_sms_integration,
+    get_twilio_sms_verification_config,
+    get_twilio_sms_verification_status,
+    VerifyTwilioSMSIntegration,
+    Verify_twilio_sms_integration,
+)
+
+VerifyTwilioSMSIntegrationTask = verify_twilio_sms_integration_task
+Verify_twilio_sms_integration_task = verify_twilio_sms_integration_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Verify SendGrid Email Integration Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.verify_sendgrid_email_integration_task",
+)
+def verify_sendgrid_email_integration_task(
+    to_email: Optional[str] = None,
+    subject: Optional[str] = None,
+    html_body: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task to verify SendGrid email integration and configuration."""
+    from app.services.notification_services import verify_sendgrid_email_integration
+    return verify_sendgrid_email_integration(
+        to_email=to_email,
+        subject=subject,
+        html_body=html_body,
+        tenant_id=tenant_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_SENDGRID_VERIFICATION_CONFIG,
+    verify_sendgrid_email_integration,
+    get_sendgrid_email_verification_config,
+    get_sendgrid_email_verification_status,
+    VerifySendGridEmailIntegration,
+    Verify_sendgrid_email_integration,
+)
+
+VerifySendGridEmailIntegrationTask = verify_sendgrid_email_integration_task
+Verify_sendgrid_email_integration_task = verify_sendgrid_email_integration_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Delivery Tracking Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_delivery_tracking_task",
+)
+def add_notification_delivery_tracking_task(
+    tenant_id: Optional[str] = None,
+    delivery_id: Optional[int] = None,
+    job_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    status: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for notification delivery lifecycle tracking."""
+    from app.services.notification_services import track_notification_delivery
+    return track_notification_delivery(
+        tenant_id=tenant_id,
+        delivery_id=delivery_id,
+        job_id=job_id,
+        recipient_id=recipient_id,
+        channel=channel,
+        status=status,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_DELIVERY_TRACKING_CONFIG,
+    DELIVERY_LIFECYCLE_STATUSES,
+    track_notification_delivery,
+    add_notification_delivery_tracking,
+    get_delivery_tracking_config,
+    get_delivery_tracking_status,
+    AddNotificationDeliveryTracking,
+    Add_notification_delivery_tracking,
+)
+
+AddNotificationDeliveryTrackingTask = add_notification_delivery_tracking_task
+Add_notification_delivery_tracking_task = add_notification_delivery_tracking_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Retry Logic Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_retry_logic_task",
+)
+def add_notification_retry_logic_task(
+    tenant_id: Optional[str] = None,
+    delivery_id: Optional[int] = None,
+    max_retries: Optional[int] = None,
+    channel: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for bounded notification retry policy configuration."""
+    from app.services.notification_services import add_notification_retry_logic
+    return add_notification_retry_logic(
+        tenant_id=tenant_id,
+        delivery_id=delivery_id,
+        max_retries=max_retries,
+        channel=channel,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_NOTIFICATION_RETRY_CONFIG,
+    NOTIFICATION_RETRY_MAX_RETRIES,
+    NOTIFICATION_RETRY_BACKOFF,
+    configure_notification_retry_logic,
+    add_notification_retry_logic,
+    get_notification_retry_config,
+    get_notification_retry_status,
+    AddNotificationRetryLogic,
+    Add_notification_retry_logic,
+)
+
+AddNotificationRetryLogicTask = add_notification_retry_logic_task
+Add_notification_retry_logic_task = add_notification_retry_logic_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Store Notification History Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.store_notification_history_task",
+)
+def store_notification_history_task(
+    tenant_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    event_type: Optional[str] = None,
+    status: str = "QUEUED",
+    job_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for storing and verifying notification history."""
+    from app.services.notification_services import store_notification_history
+    return store_notification_history(
+        tenant_id=tenant_id,
+        recipient_id=recipient_id,
+        channel=channel,
+        event_type=event_type,
+        status=status,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_NOTIFICATION_HISTORY_CONFIG,
+    NOTIFICATION_HISTORY_NAME,
+    NOTIFICATION_HISTORY_RETENTION_DAYS,
+    store_notification_history,
+    get_notification_history_config,
+    get_notification_history_status,
+    StoreNotificationHistory,
+    Store_notification_history,
+    record_notification_history,
+    get_notification_history,
+)
+
+StoreNotificationHistoryTask = store_notification_history_task
+Store_notification_history_task = store_notification_history_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Add Customer Notification Preferences Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_customer_notification_preferences_task",
+)
+def add_customer_notification_preferences_task(
+    tenant_id: Optional[str] = None,
+    customer_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    notification_type: Optional[str] = None,
+    mandatory: bool = False,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for customer notification preferences configuration."""
+    from app.services.notification_services import (
+        configure_customer_notification_preferences,
+    )
+    return configure_customer_notification_preferences(
+        tenant_id=tenant_id,
+        customer_id=customer_id,
+        channel=channel,
+        notification_type=notification_type,
+        mandatory=mandatory,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_CUSTOMER_PREFERENCES_CONFIG,
+    configure_customer_notification_preferences,
+    add_customer_notification_preferences,
+    get_customer_notification_preferences_config,
+    get_customer_notification_preferences_status,
+    AddCustomerNotificationPreferences,
+    Add_customer_notification_preferences,
+)
+
+AddCustomerNotificationPreferencesTask = add_customer_notification_preferences_task
+Add_customer_notification_preferences_task = add_customer_notification_preferences_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Add Technician Notification Preferences Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_technician_notification_preferences_task",
+)
+def add_technician_notification_preferences_task(
+    tenant_id: Optional[str] = None,
+    tech_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for technician notification preferences configuration."""
+    from app.services.preferences import (
+        configure_technician_notification_preferences,
+    )
+    return configure_technician_notification_preferences(
+        tenant_id=tenant_id,
+        tech_id=tech_id,
+        channel=channel,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.preferences import (
+    DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
+    TECHNICIAN_NOTIFICATION_CHANNELS,
+    configure_technician_notification_preferences,
+    add_technician_notification_preferences,
+    get_technician_notification_preferences_config,
+    get_technician_notification_preferences_status,
+    AddTechnicianNotificationPreferences,
+    Add_technician_notification_preferences,
+)
+
+AddTechnicianNotificationPreferencesTask = add_technician_notification_preferences_task
+Add_technician_notification_preferences_task = add_technician_notification_preferences_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Handle Provider Failures Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.handle_provider_failures_task",
+)
+def handle_provider_failures_task(
+    provider: Optional[str] = None,
+    channel: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    delivery_id: Optional[int] = None,
+    correlation_id: Optional[str] = None,
+    status_code: Optional[int] = None,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
+    attempt: int = 1,
+    max_retries: int = 3,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for classifying and handling notification provider failures."""
+    from app.services.notification_services import handle_provider_failures
+    return handle_provider_failures(
+        provider=provider,
+        channel=channel,
+        tenant_id=tenant_id,
+        job_id=job_id,
+        recipient_id=recipient_id,
+        delivery_id=delivery_id,
+        correlation_id=correlation_id,
+        status_code=status_code,
+        error_code=error_code,
+        error_message=error_message,
+        attempt=attempt,
+        max_retries=max_retries,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_PROVIDER_FAILURE_CONFIG,
+    handle_provider_failures,
+    handle_provider_failure,
+    get_provider_failure_config,
+    get_provider_failure_status,
+    HandleProviderFailures,
+    Handle_provider_failures,
+)
+
+HandleProviderFailuresTask = handle_provider_failures_task
+Handle_provider_failures_task = handle_provider_failures_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Templates Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_templates_task",
+)
+def add_notification_templates_task(
+    template_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    recipient_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    context: Optional[dict[str, Any]] = None,
+    locale: str = "en",
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task entrypoint for validated notification templates."""
+    from app.services.notification_services import add_notification_templates
+    return add_notification_templates(
+        template_id=template_id,
+        channel=channel,
+        tenant_id=tenant_id,
+        recipient_id=recipient_id,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        context=context,
+        locale=locale,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_NOTIFICATION_TEMPLATE_CONFIG,
+    add_notification_templates,
+    get_notification_templates_config,
+    get_notification_templates_status,
+    AddNotificationTemplates,
+    Add_notification_templates,
+)
+
+AddNotificationTemplatesTask = add_notification_templates_task
+Add_notification_templates_task = add_notification_templates_task
+
+
+# ---------------------------------------------------------------------------
+# Notification Services: Add Notification Delivery Reports Celery Task
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    name="app.tasks.add_notification_delivery_reports_task",
+)
+def add_notification_delivery_reports_task(
+    tenant_id: Optional[str] = None,
+    start_at: Optional[str] = None,
+    end_at: Optional[str] = None,
+    channel: Optional[str] = None,
+    provider: Optional[str] = None,
+    status: Optional[str] = None,
+    job_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task entrypoint for notification delivery reports."""
+    from app.services.notification_services import add_notification_delivery_reports
+    return add_notification_delivery_reports(
+        tenant_id=tenant_id,
+        start_at=start_at,
+        end_at=end_at,
+        channel=channel,
+        provider=provider,
+        status=status,
+        job_id=job_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+from app.services.notification_services import (
+    DEFAULT_DELIVERY_REPORT_CONFIG,
+    add_notification_delivery_reports,
+    get_notification_delivery_reports_config,
+    get_notification_delivery_reports_status,
+    AddNotificationDeliveryReports,
+    Add_notification_delivery_reports,
+)
+
+AddNotificationDeliveryReportsTask = add_notification_delivery_reports_task
+Add_notification_delivery_reports_task = add_notification_delivery_reports_task
+
+
 
 
 
@@ -5395,6 +5878,10 @@ def send_sms_async(
         }
         if status_callback:
             send_args["status_callback"] = status_callback
+        if tenant_id is not None:
+            send_args["tenant_id"] = tenant_id
+        if correlation_id is not None:
+            send_args["correlation_id"] = correlation_id
         result = service.send_sms(**send_args)
     except Exception as exc:
         if safe_delivery_id is not None:
@@ -5407,9 +5894,27 @@ def send_sms_async(
         raise
     if safe_delivery_id is not None:
         from .services.ai.FieldOpsAI.agents.communication_agent.channels import mark_delivery
+        from .services.notification_services import classify_notification_failure
+
+        raw_err_code = getattr(result, "error_code", None)
+        status_code = int(raw_err_code) if raw_err_code and str(raw_err_code).isdigit() else None
+        is_transient, _ = classify_notification_failure(status_code=status_code)
+        will_retry = bool(
+            not result.success
+            and is_transient
+            and self.request.retries < self.max_retries
+        )
         result_db = SessionLocal()
         try:
-            delivery_status = "accepted" if result.success else "failed"
+            delivery_status = (
+                "accepted"
+                if result.success
+                else "retrying"
+                if will_retry
+                else "permanent_failure"
+                if not is_transient
+                else "failed"
+            )
             mark_delivery(
                 result_db, safe_delivery_id, delivery_status,
                 None if result.success else (result.error_message or "SMS provider rejected message")[:500],
@@ -5417,7 +5922,7 @@ def send_sms_async(
             )
         finally:
             result_db.close()
-        if not result.success and self.request.retries < self.max_retries:
+        if will_retry:
             raise self.retry(exc=RuntimeError(result.error_message or "SMS delivery failed"), countdown=2 ** (self.request.retries + 1))
     return result
 
@@ -5539,17 +6044,29 @@ def send_push_async(self, title: str, body: str, delivery_id: int):
                 )
             )
     except Exception as exc:
+        from .services.fcm import FCM_PERMANENT_ERROR_CODES
+        from .services.notification_services import classify_notification_failure
+
         error_type = type(exc).__name__
-        permanent = isinstance(exc, PermanentPushDeliveryError) or error_type in {
-            "UnregisteredError",
-            "InvalidArgumentError",
-        }
+        resp = getattr(exc, "response", None)
+        http_status = getattr(resp, "status_code", None) if resp is not None else None
+        is_transient, _ = classify_notification_failure(
+            status_code=int(http_status) if http_status is not None else None,
+            error_code=error_type,
+            exc=exc,
+        )
+        permanent = (
+            isinstance(exc, PermanentPushDeliveryError)
+            or error_type in FCM_PERMANENT_ERROR_CODES
+            or (http_status is not None and not is_transient)
+        )
+        will_retry = bool(not permanent and self.request.retries < self.max_retries)
         failed_db = SessionLocal()
         try:
             mark_delivery(
                 failed_db,
                 delivery_id,
-                "permanent_failure" if permanent else "failed",
+                "permanent_failure" if permanent else ("retrying" if will_retry else "failed"),
                 f"Push provider error: {error_type}",
                 increment_attempt=False,
             )
@@ -5571,7 +6088,7 @@ def send_push_async(self, title: str, body: str, delivery_id: int):
                 failed_db.commit()
         finally:
             failed_db.close()
-        if not permanent and self.request.retries < self.max_retries:
+        if will_retry:
             raise self.retry(exc=RuntimeError("Push delivery temporarily failed"), countdown=2 ** (self.request.retries + 1))
         return {"success": False, "status": "permanent_failure" if permanent else "failed"}
 
@@ -5903,3 +6420,94 @@ def send_email_async(
         "error": result.error,
         "simulated": result.simulated,
     }
+
+
+# ---------------------------------------------------------------------------
+# Third-Party Integration Reliability: Add Retry Mechanism Celery Task
+# ---------------------------------------------------------------------------
+
+from app.services.integration_retry import (
+    DEFAULT_BACKOFF_STRATEGY,
+    DEFAULT_CLASS_MAX_ATTEMPTS,
+    DEFAULT_EXPONENTIAL_BACKOFF_CONFIG,
+    DEFAULT_INTEGRATION_RETRY_CONFIG,
+    MAX_ALLOWED_BACKOFF_DELAY_SECONDS,
+    AddExponentialBackoff,
+    AddRetryMechanism,
+    Add_exponential_backoff,
+    Add_retry_mechanism,
+    ExponentialBackoffPolicy,
+    IntegrationRetryExecutor,
+    IntegrationRetryPolicy,
+    add_exponential_backoff,
+    add_retry_mechanism,
+    compute_exponential_backoff_with_jitter,
+    get_exponential_backoff_config,
+    get_exponential_backoff_status,
+    get_integration_retry_config,
+    get_integration_retry_status,
+)
+
+
+@celery_app.task(
+    name="app.tasks.add_retry_mechanism_task",
+)
+def add_retry_mechanism_task(
+    integration_class: str = "default",
+    max_attempts: Optional[int] = None,
+    tenant_id: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for standardized bounded integration retry mechanism."""
+    return add_retry_mechanism(
+        integration_class=integration_class,
+        max_attempts=max_attempts,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+AddRetryMechanismTask = add_retry_mechanism_task
+Add_retry_mechanism_task = add_retry_mechanism_task
+
+
+@celery_app.task(
+    name="app.tasks.add_exponential_backoff_task",
+)
+def add_exponential_backoff_task(
+    integration_class: str = "default",
+    max_attempts: Optional[int] = None,
+    base_delay_seconds: float = 1.0,
+    max_delay_seconds: float = 16.0,
+    multiplier: float = 2.0,
+    jitter: bool = True,
+    jitter_mode: str = "equal",
+    jitter_ratio: float = 0.25,
+    tenant_id: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    run_checks: bool = False,
+) -> dict[str, Any]:
+    """Celery task for bounded exponential backoff with jitter."""
+    return add_exponential_backoff(
+        integration_class=integration_class,
+        max_attempts=max_attempts,
+        base_delay_seconds=base_delay_seconds,
+        max_delay_seconds=max_delay_seconds,
+        multiplier=multiplier,
+        jitter=jitter,
+        jitter_mode=jitter_mode,
+        jitter_ratio=jitter_ratio,
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+        run_checks=run_checks,
+    )
+
+
+AddExponentialBackoffTask = add_exponential_backoff_task
+Add_exponential_backoff_task = add_exponential_backoff_task

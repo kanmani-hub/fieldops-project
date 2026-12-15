@@ -143,6 +143,48 @@ class RedisCacheManager:
         result = self._execute_with_retry(self.client.persist, key)
         return bool(result)
 
+    def get_maps_quota_metrics(
+        self,
+        *,
+        tenant_id: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return safe Redis quota telemetry snapshot for Google Maps API usage."""
+        from app.services.google_maps_client import get_maps_quota_monitoring_report
+
+        report = get_maps_quota_monitoring_report(
+            self,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+        )
+        report["redis_degraded_mode"] = bool(self._degraded_mode)
+        return report
+
+    def get_integration_metrics(
+        self,
+        *,
+        provider: Optional[str] = None,
+        operation: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return integration telemetry report even when Redis enters degraded mode."""
+        from app.services.integration_metrics import get_integration_metrics_report
+
+        report = get_integration_metrics_report(
+            self,
+            provider=provider,
+            operation=operation,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+        )
+        report["redis_degraded_mode"] = bool(self._degraded_mode)
+        return report
+
     def __getattr__(self, name):
         if name == "client":
             raise AttributeError("client attribute not initialized")
@@ -2585,6 +2627,32 @@ from app.services.websocket_reconnection_service import (
     Test_concurrent_connections,
     get_concurrent_connections_status,
     get_concurrent_connections_test_results,
+)
+
+
+# ---------------------------------------------------------------------------
+# Google Maps Integration: Add API Quota Monitoring Re-exports
+# ---------------------------------------------------------------------------
+
+from app.services.google_maps_client import (
+    DEFAULT_MAPS_QUOTA_MONITORING_CONFIG,
+    AddAPIQuotaMonitoring,
+    Add_api_quota_monitoring,
+    add_api_quota_monitoring,
+    add_maps_quota_monitoring,
+    get_maps_quota_monitoring_config,
+    get_maps_quota_monitoring_report,
+    get_maps_quota_monitoring_status,
+)
+from app.services.integration_metrics import (
+    DEFAULT_INTEGRATION_METRICS_CONFIG,
+    STABLE_INTEGRATION_METRIC_NAMES,
+    AddIntegrationMetrics,
+    Add_integration_metrics,
+    add_integration_metrics,
+    get_integration_metrics_config,
+    get_integration_metrics_report,
+    get_integration_metrics_status,
 )
 
 

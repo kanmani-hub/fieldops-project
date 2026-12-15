@@ -96,6 +96,8 @@ class MetricsCollector:
         self.active_agents = 0
         self._agents: defaultdict[str, AgentMetric] = defaultdict(AgentMetric)
         self._tenants: defaultdict[str, TenantMetric] = defaultdict(TenantMetric)
+        self._provider_health: dict[str, dict[str, Any]] = {}
+        self._integration_alerts: deque[dict[str, Any]] = deque(maxlen=200)
         self._snapshots: deque[tuple[float, dict[str, Any]]] = deque()
         self._task: asyncio.Task[None] | None = None
         self._started_at = time.monotonic()
@@ -131,7 +133,54 @@ class MetricsCollector:
     def set_active_agents(self, value: int) -> None:
         self.active_agents = max(0, int(value))
 
+    def record_provider_health(
+        self,
+        *,
+        provider: str,
+        state: str,
+        config_ready: bool,
+        live_available: bool,
+    ) -> None:
+        """Record sanitized non-secret readiness and availability state for a provider."""
+        self._provider_health[str(provider)] = {
+            "state": str(state),
+            "config_ready": bool(config_ready),
+            "live_available": bool(live_available),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def record_integration_alert(
+        self,
+        *,
+        provider: str,
+        operation: str,
+        alert_type: str,
+        severity: str,
+        grouped_count: int = 1,
+        tenant_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None:
+        """Record a sanitized operational integration alert in bounded collector history."""
+        self._integration_alerts.append(
+            {
+                "provider": str(provider),
+                "operation": str(operation),
+                "alert_type": str(alert_type),
+                "severity": str(severity),
+                "grouped_count": int(grouped_count),
+                "tenant_id": tenant_id,
+                "correlation_id": correlation_id,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
     def snapshot(self) -> dict[str, Any]:
+        try:
+            from app.services.integration_metrics import snapshot_in_memory_integration_metrics
+
+            integration_snapshot = snapshot_in_memory_integration_metrics()
+        except Exception:
+            integration_snapshot = {"totals": {}, "dimensions": {}}
         snapshot = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "tasks_total": self.tasks_total,
@@ -143,6 +192,9 @@ class MetricsCollector:
             "queue_wait_time": self.queue_wait_time.as_dict(),
             "queue_depth": self.queue_depth,
             "active_agents": self.active_agents,
+            "provider_health": dict(self._provider_health),
+            "integration_metrics": integration_snapshot,
+            "integration_alerts": list(self._integration_alerts),
             "alerts": self.alerts(),
         }
         return snapshot

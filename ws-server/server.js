@@ -1047,6 +1047,117 @@ app.post('/technician-location/broadcast', (req, res) => {
   });
 });
 
+function buildTechnicianRouteDisplayPayload(payload) {
+  const isFallback = Boolean(payload?.route_status?.fallback_used || payload?.fallback_used);
+  const isDegraded = Boolean(payload?.route_status?.degraded ?? isFallback);
+  const routeStatus = payload?.route_status && typeof payload.route_status === 'object'
+    ? {
+        state: String(payload.route_status.state || (isDegraded ? 'DEGRADED_FALLBACK' : 'ON_TRACK')),
+        precision: String(payload.route_status.precision || (isDegraded ? 'estimated_haversine' : 'traffic_aware')),
+        degraded: isDegraded,
+        fallback_used: isFallback,
+        fallback_reason: payload.route_status.fallback_reason || null,
+        eta_source: payload.route_status.eta_source || (isFallback ? 'FallbackETAService' : 'traffic_aware_route'),
+      }
+    : {
+        state: isDegraded ? 'DEGRADED_FALLBACK' : 'ON_TRACK',
+        precision: isDegraded ? 'estimated_haversine' : 'traffic_aware',
+        degraded: isDegraded,
+        fallback_used: isFallback,
+        fallback_reason: payload?.fallback_reason || null,
+        eta_source: isFallback ? 'FallbackETAService' : 'traffic_aware_route',
+      };
+
+  const curLoc = payload?.current_location && typeof payload.current_location === 'object'
+    ? {
+        latitude: Number(payload.current_location.latitude),
+        longitude: Number(payload.current_location.longitude),
+        last_ping: payload.current_location.last_ping || null,
+        stale: Boolean(payload.current_location.stale),
+      }
+    : (payload?.latitude !== undefined && payload?.longitude !== undefined
+        ? { latitude: Number(payload.latitude), longitude: Number(payload.longitude), stale: false }
+        : null);
+
+  const jobSite = payload?.job_site && typeof payload.job_site === 'object'
+    ? {
+        job_id: payload.job_site.job_id !== undefined ? payload.job_site.job_id : payload.job_id,
+        latitude: payload.job_site.latitude !== undefined ? Number(payload.job_site.latitude) : null,
+        longitude: payload.job_site.longitude !== undefined ? Number(payload.job_site.longitude) : null,
+        address: payload.job_site.address || null,
+      }
+    : null;
+
+  return {
+    type: 'route_display_update',
+    event: 'technician.route.updated',
+    status: 'AVAILABLE',
+    ui_data: ['current_location', 'job_site', 'eta', 'route_status'],
+    tenant_id: String(payload.tenant_id),
+    technician_id: String(payload.technician_id),
+    job_id: payload.job_id !== undefined ? payload.job_id : null,
+    entity_id: payload.entity_id || (payload.job_id !== undefined ? String(payload.job_id) : String(payload.technician_id)),
+    correlation_id: payload.correlation_id || null,
+    current_location: curLoc,
+    job_site: jobSite,
+    eta: payload.eta || null,
+    route_status: routeStatus,
+    timestamp: payload.timestamp || new Date().toISOString(),
+    event_id: payload.event_id,
+  };
+}
+
+app.get('/route-display/status', (req, res) => {
+  res.json({
+    status: 'AVAILABLE',
+    ui_data: ['current_location', 'job_site', 'eta', 'route_status'],
+  });
+});
+
+app.get('/route-display/config', (req, res) => {
+  res.json({
+    status: 'AVAILABLE',
+    ui_data: ['current_location', 'job_site', 'eta', 'route_status'],
+    source_of_truth: 'POSTGRESQL',
+    exposes_degraded_state: true,
+    require_tenant_id: true,
+  });
+});
+
+app.post('/technician-route/broadcast', (req, res) => {
+  const payload = req.body;
+  if (!payload || typeof payload !== 'object') {
+    return res.status(400).json({ error: 'Invalid JSON payload' });
+  }
+
+  const { technician_id, tenant_id, event_id } = payload;
+  if (!technician_id || !isValidTenantId(tenant_id)) {
+    return res.status(400).json({
+      error: 'technician_id and valid tenant_id are mandatory fields',
+    });
+  }
+
+  if (isDuplicateEvent(event_id)) {
+    return res.status(200).json({
+      event: 'technician.route.updated',
+      status: 'AVAILABLE',
+      ui_data: ['current_location', 'job_site', 'eta', 'route_status'],
+      tenant_id: String(tenant_id),
+      technician_id: String(technician_id),
+      duplicate: true,
+      status_code: 'SKIPPED',
+    });
+  }
+
+  const routePayload = buildTechnicianRouteDisplayPayload(payload);
+  const emitResult = validateAndEmitTenantEvent('technician.route.updated', routePayload, req.headers['x-tenant-id']);
+  if (!emitResult.delivered) {
+    return res.status(emitResult.code && emitResult.code.startsWith('CROSS_TENANT') ? 403 : 400).json(emitResult);
+  }
+
+  return res.json(routePayload);
+});
+
 
 // Broadcast job status update directly via HTTP into the WebSocket server
 app.post('/job-status/broadcast', (req, res) => {
@@ -1361,4 +1472,5 @@ module.exports = {
   validateAndEmitTenantEvent,
   verifyJwtToken,
   isDuplicateEvent,
+  buildTechnicianRouteDisplayPayload,
 };

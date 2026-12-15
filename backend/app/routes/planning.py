@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Response, Query, Request, HTTPException
+from fastapi import APIRouter, Depends, Header, Response, Query, Request, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from datetime import datetime, timezone, timedelta
@@ -6,7 +6,19 @@ from typing import Optional
 
 from ..database import get_db
 from ..models import Job, Technician
+from ..redis_client import get_redis_client
 from .. import schemas
+from app.services.eta_service import ETAService, RouteOptimizationService
+from app.services.google_maps_client import (
+    DEFAULT_MULTI_JOB_ROUTE_PLANNING_CONFIG,
+    DEFAULT_ROUTE_OPTIMIZATION_CONFIG,
+    GoogleMapsClient,
+    MapsAPIException,
+    get_multi_job_route_planning_config,
+    get_multi_job_route_planning_status,
+    get_route_optimization_config,
+    get_route_optimization_status,
+)
 
 from app.auth.dependencies import AuthenticatedUser, require_permission
 
@@ -502,4 +514,219 @@ def execute_intake_and_planning_workflow(
             },
         )
     return res
+
+
+# ---------------------------------------------------------------------------
+# Route Optimization Proposal Endpoints
+# ---------------------------------------------------------------------------
+
+
+class RouteOptimizationRequest(schemas.BaseModel):
+    technician_id: Optional[str] = None
+    job_ids: Optional[list[int]] = None
+    job_id: Optional[int] = None
+    candidate_technician_ids: Optional[list[str | int]] = None
+    traffic_model: str = "best_guess"
+    allow_fallback: bool = True
+
+
+def _map_route_optimization_exception(exc: MapsAPIException) -> HTTPException:
+    code = str(getattr(exc, "status_code", "maps_error") or "maps_error")
+    detail = str(getattr(exc, "message", "Map provider error"))
+    if code == "INVALID_REQUEST":
+        return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
+    if code in ("maps_quota", "OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"):
+        return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail)
+    if code == "maps_timeout":
+        return HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=detail)
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+
+
+@router.get(
+    "/planning/route-optimization/status",
+    summary="Get Route Optimization Status",
+    description="Returns canonical status contract for Add route optimization.",
+)
+def get_planning_route_optimization_status_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+) -> dict[str, str]:
+    """Return canonical status contract for Add route optimization."""
+    _ = current_user
+    return get_route_optimization_status()
+
+
+@router.get(
+    "/planning/route-optimization/config",
+    summary="Get Route Optimization Configuration",
+    description="Returns runtime configuration and domain boundary rules for route optimization.",
+)
+def get_planning_route_optimization_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+):
+    """Return route optimization configuration scoped to the authenticated tenant."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_route_optimization_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/planning/route-optimization/propose",
+    summary="Propose Optimized Route",
+    description=(
+        "Computes a deterministic, non-mutating route proposal using authoritative "
+        "FieldOps job/technician/SLA/emergency rules and Google Maps distance/travel-time signals."
+    ),
+)
+async def post_planning_route_optimization_propose_route(
+    payload: RouteOptimizationRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Propose an optimized route without mutating job assignments."""
+    if x_tenant_id is not None and x_tenant_id.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    entity_id = (
+        str(payload.job_id)
+        if payload.job_id is not None
+        else payload.technician_id
+    )
+    maps_client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=entity_id,
+        correlation_id=correlation_id,
+    )
+    service = RouteOptimizationService(db, redis_client, maps_client=maps_client)
+    try:
+        if payload.technician_id is not None and payload.job_ids is not None:
+            return await service.propose_route_for_technician(
+                technician_id=payload.technician_id,
+                job_ids=payload.job_ids,
+                traffic_model=payload.traffic_model,
+                allow_fallback=payload.allow_fallback,
+                tenant_id=current_user.tenant_id,
+                correlation_id=correlation_id,
+            )
+        if payload.job_id is not None:
+            return await service.propose_technician_route_for_job(
+                job_id=payload.job_id,
+                candidate_technician_ids=payload.candidate_technician_ids,
+                traffic_model=payload.traffic_model,
+                allow_fallback=payload.allow_fallback,
+                tenant_id=current_user.tenant_id,
+                correlation_id=correlation_id,
+            )
+    except MapsAPIException as exc:
+        raise _map_route_optimization_exception(exc) from exc
+
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail="Provide either (technician_id, job_ids) or job_id.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Job Route Planning Endpoints (/planning/multi-job-route/*)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/planning/multi-job-route/status",
+    summary="Get Multi-Job Route Planning Status",
+    description="Returns canonical status contract for Add multi-job route planning.",
+)
+def get_planning_multi_job_route_status_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+) -> dict[str, str]:
+    """Return canonical status contract for Add multi-job route planning."""
+    _ = current_user
+    return get_multi_job_route_planning_status()
+
+
+@router.get(
+    "/planning/multi-job-route/config",
+    summary="Get Multi-Job Route Planning Configuration",
+    description="Returns runtime configuration and constraint rules for multi-job route planning.",
+)
+def get_planning_multi_job_route_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+):
+    """Return tenant-scoped configuration for multi-job route planning."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if resolved_tenant_hdr is not None and resolved_tenant_hdr.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+    return get_multi_job_route_planning_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
+
+
+@router.post(
+    "/planning/multi-job-route/plan",
+    response_model=schemas.MultiJobRoutePlanResponse,
+    summary="Plan Multi-Job Route",
+    description=(
+        "Plans a deterministic, non-mutating ordered job sequence for a technician "
+        "across multiple eligible same-tenant jobs using travel transitions, fixed appointments, "
+        "emergency priority, and SLA constraints."
+    ),
+)
+async def post_planning_multi_job_route_plan_route(
+    payload: schemas.MultiJobRoutePlanRequest,
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLANNING_VIEW)),
+    db: Session = Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Plan an ordered multi-job sequence without mutating assignments."""
+    resolved_tenant_hdr = x_tenant_id if isinstance(x_tenant_id, str) else None
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    if resolved_tenant_hdr is not None and resolved_tenant_hdr.strip() != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant access denied",
+        )
+
+    maps_client = GoogleMapsClient(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        entity_id=payload.technician_id,
+        correlation_id=resolved_corr,
+    )
+    service = RouteOptimizationService(db, redis_client, maps_client=maps_client)
+    try:
+        return await service.plan_multi_job_route(
+            technician_id=payload.technician_id,
+            job_ids=payload.job_ids,
+            fixed_job_appointments=payload.fixed_job_appointments,
+            traffic_model=payload.traffic_model,
+            allow_fallback=payload.allow_fallback,
+            max_stops=payload.max_stops,
+            tenant_id=current_user.tenant_id,
+            correlation_id=resolved_corr,
+        )
+    except MapsAPIException as exc:
+        raise _map_route_optimization_exception(exc) from exc
 
