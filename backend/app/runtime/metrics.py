@@ -97,6 +97,7 @@ class MetricsCollector:
         self._agents: defaultdict[str, AgentMetric] = defaultdict(AgentMetric)
         self._tenants: defaultdict[str, TenantMetric] = defaultdict(TenantMetric)
         self._provider_health: dict[str, dict[str, Any]] = {}
+        self._integration_alerts: deque[dict[str, Any]] = deque(maxlen=200)
         self._snapshots: deque[tuple[float, dict[str, Any]]] = deque()
         self._task: asyncio.Task[None] | None = None
         self._started_at = time.monotonic()
@@ -148,6 +149,31 @@ class MetricsCollector:
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    def record_integration_alert(
+        self,
+        *,
+        provider: str,
+        operation: str,
+        alert_type: str,
+        severity: str,
+        grouped_count: int = 1,
+        tenant_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None:
+        """Record a sanitized operational integration alert in bounded collector history."""
+        self._integration_alerts.append(
+            {
+                "provider": str(provider),
+                "operation": str(operation),
+                "alert_type": str(alert_type),
+                "severity": str(severity),
+                "grouped_count": int(grouped_count),
+                "tenant_id": tenant_id,
+                "correlation_id": correlation_id,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
     def snapshot(self) -> dict[str, Any]:
         try:
             from app.services.integration_metrics import snapshot_in_memory_integration_metrics
@@ -168,6 +194,7 @@ class MetricsCollector:
             "active_agents": self.active_agents,
             "provider_health": dict(self._provider_health),
             "integration_metrics": integration_snapshot,
+            "integration_alerts": list(self._integration_alerts),
             "alerts": self.alerts(),
         }
         return snapshot

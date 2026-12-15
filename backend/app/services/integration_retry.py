@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from ..context import correlation_id_ctx
 from ..models import AuditEvent, NotificationChannelDelivery, NotificationDelivery
+from .integration_alerts import trigger_integration_failure_alert
 from .integration_errors import (
     IntegrationError,
     IntegrationErrorCategory,
@@ -552,6 +553,20 @@ class IntegrationRetryExecutor:
             reason=std_err.safe_message,
             extra_fields={"attempts_used": attempt},
             summary_prefix=f"{prefix} after {attempt}/{max_attempts} attempt(s)",
+        )
+        alert_kind = "retry_exhaustion" if (max_attempts > 1 and attempt >= max_attempts) else "provider_failure"
+        trigger_integration_failure_alert(
+            alert_type=alert_kind,
+            provider=provider,
+            operation=operation,
+            reason=std_err.safe_message,
+            observed_value=attempt,
+            threshold_value=max_attempts if alert_kind == "retry_exhaustion" else 1,
+            db=self.db,
+            redis_client=self.redis,
+            tenant_id=tenant_id,
+            entity_id=entity_id or job_id,
+            correlation_id=correlation_id,
         )
 
     def _should_retry(

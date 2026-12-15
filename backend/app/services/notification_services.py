@@ -75,6 +75,17 @@ from .integration_metrics import (
     get_integration_metrics_status,
     record_integration_metric,
 )
+from .integration_alerts import (
+    DEFAULT_INTEGRATION_FAILURE_ALERTS_CONFIG,
+    INTEGRATION_ALERT_TYPES,
+    AddIntegrationFailureAlerts,
+    Add_integration_failure_alerts,
+    add_integration_failure_alerts,
+    evaluate_integration_alert_thresholds,
+    get_integration_failure_alerts_config,
+    get_integration_failure_alerts_status,
+    trigger_integration_failure_alert,
+)
 from .integration_timeouts import (
     DEFAULT_PROVIDER_TIMEOUT_CONFIG,
     PROVIDER_OPERATION_TIMEOUTS,
@@ -723,6 +734,19 @@ class SendGridEmailService:
                     summary_prefix=f"SendGrid transport failure: {type(exc).__name__}",
                 )
                 if not will_retry:
+                    alert_kind = "retry_exhaustion" if (self.max_retries > 1 and attempt + 1 >= self.max_retries) else "provider_failure"
+                    trigger_integration_failure_alert(
+                        alert_type=alert_kind,
+                        provider="sendgrid",
+                        operation="send_email",
+                        reason=f"SendGrid {type(exc).__name__}",
+                        observed_value=attempt + 1,
+                        threshold_value=self.max_retries,
+                        redis_client=timeout_redis,
+                        tenant_id=norm_tenant,
+                        entity_id=entity_str,
+                        correlation_id=resolved_corr,
+                    )
                     return EmailResult(
                         False,
                         status_code=503,

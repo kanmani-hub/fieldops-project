@@ -16,6 +16,11 @@ from app.services.integration_metrics import (
     get_integration_metrics_report,
     get_integration_metrics_status,
 )
+from app.services.integration_alerts import (
+    evaluate_integration_alert_thresholds,
+    get_integration_failure_alerts_config,
+    get_integration_failure_alerts_status,
+)
 from app.services.provider_health import (
     check_all_providers_health,
     format_provider_health_prometheus,
@@ -563,4 +568,49 @@ def get_integration_metrics_prometheus_route(
         correlation_id=resolved_corr,
     )
     return format_integration_metrics_prometheus(report)
+
+
+@router.get("/integrations/alerts/status")
+def get_integration_alerts_status_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+) -> dict:
+    """Return canonical status contract for integration failure alerts."""
+    _ = current_user
+    return get_integration_failure_alerts_status()
+
+
+@router.get("/integrations/alerts/config")
+def get_integration_alerts_config_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+) -> dict:
+    """Return tenant-scoped threshold configuration for integration failure alerts."""
+    _enforce_metrics_tenant_access(current_user, x_tenant_id)
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    return get_integration_failure_alerts_config(
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
+
+
+@router.post("/integrations/alerts/evaluate")
+def evaluate_integration_alerts_route(
+    provider: Optional[str] = Query(default=None),
+    operation: Optional[str] = Query(default=None),
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+    redis_client=Depends(get_redis_client),
+) -> dict:
+    """Evaluate integration metrics against thresholds and emit grouped operational alerts."""
+    _enforce_metrics_tenant_access(current_user, x_tenant_id)
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    return evaluate_integration_alert_thresholds(
+        redis_client=redis_client,
+        provider=provider,
+        operation=operation,
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
 

@@ -416,9 +416,12 @@ def test_failures_traced_consistently_across_retries_with_correlation_id(sqlite_
             )
 
     fail_records = [
-        rec for rec in caplog.records if getattr(rec, "correlation_id", None) == "corr-retry-fail-2"
+        rec
+        for rec in caplog.records
+        if getattr(rec, "correlation_id", None) == "corr-retry-fail-2"
+        and hasattr(rec, "event_name")
     ]
-    fail_events = [rec.event_name for rec in fail_records if hasattr(rec, "event_name")]
+    fail_events = [rec.event_name for rec in fail_records]
     assert fail_events == [
         "integration.call.retried",
         "integration.call.retried",

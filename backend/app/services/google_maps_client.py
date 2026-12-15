@@ -49,6 +49,17 @@ from .integration_metrics import (
     get_integration_metrics_status,
     record_integration_metric,
 )
+from .integration_alerts import (
+    DEFAULT_INTEGRATION_FAILURE_ALERTS_CONFIG,
+    INTEGRATION_ALERT_TYPES,
+    AddIntegrationFailureAlerts,
+    Add_integration_failure_alerts,
+    add_integration_failure_alerts,
+    evaluate_integration_alert_thresholds,
+    get_integration_failure_alerts_config,
+    get_integration_failure_alerts_status,
+    trigger_integration_failure_alert,
+)
 from .integration_timeouts import (
     DEFAULT_PROVIDER_TIMEOUT_CONFIG,
     PROVIDER_OPERATION_TIMEOUTS,
@@ -902,6 +913,18 @@ class GoogleMapsClient:
                         "entity_id": resolved_entity,
                         "correlation_id": resolved_corr,
                     },
+                )
+                trigger_integration_failure_alert(
+                    alert_type="quota_pressure",
+                    provider="google_maps",
+                    operation=safe_op,
+                    reason=f"Google Maps quota pressure ({safe_reason})",
+                    observed_value=rl_total,
+                    threshold_value=threshold,
+                    redis_client=self.redis,
+                    tenant_id=resolved_tenant,
+                    entity_id=resolved_entity,
+                    correlation_id=resolved_corr,
                 )
         except Exception:
             pass
