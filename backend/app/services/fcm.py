@@ -9,6 +9,7 @@ authenticate with Firebase Admin.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import json
 import os
 import re
@@ -162,18 +163,19 @@ def validate_push_payload(
     return safe_title, safe_body, safe_notification_type
 
 
-def validate_firebase_credentials() -> dict[str, Any]:
+def validate_firebase_credentials(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """
     Validate Firebase / Expo push credential configuration without exposing
     raw secrets, private keys, or access tokens.
     """
-    service_account_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    source = os.environ if env is None else env
+    service_account_json = str(source.get("FIREBASE_SERVICE_ACCOUNT_JSON") or "").strip()
     cred_path = (
-        os.getenv("FIREBASE_CREDENTIALS_PATH", "").strip()
-        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        str(source.get("FIREBASE_CREDENTIALS_PATH") or "").strip()
+        or str(source.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
     )
-    project_id = os.getenv("FIREBASE_PROJECT_ID", "").strip()
-    expo_token = os.getenv("EXPO_ACCESS_TOKEN", "").strip()
+    project_id = str(source.get("FIREBASE_PROJECT_ID") or "").strip()
+    expo_token = str(source.get("EXPO_ACCESS_TOKEN") or "").strip()
 
     firebase_admin_available = False
     firebase_initialized = False
@@ -818,3 +820,16 @@ def handle_fcm_provider_failure(**kwargs: Any) -> dict[str, Any]:
     kwargs.setdefault("provider", "FCM")
     kwargs.setdefault("channel", "push")
     return handle_provider_failures(**kwargs)
+
+
+from .provider_health import (
+    DEFAULT_PROVIDER_HEALTH_CONFIG,
+    PROVIDER_HEALTH_STATES,
+    AddProviderHealthChecks,
+    Add_provider_health_checks,
+    add_provider_health_checks,
+    check_all_providers_health,
+    check_provider_health,
+    get_provider_health_config,
+    get_provider_health_status,
+)

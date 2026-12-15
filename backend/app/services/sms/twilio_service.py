@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 import time
@@ -133,23 +134,25 @@ def validate_twilio_credentials(
     *,
     dry_run: bool | None = None,
     test_mode: bool | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Validate Twilio credentials and sender configuration without logging or
     exposing auth tokens, full account SIDs, or raw sender phone numbers.
     """
-    account_sid = (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
-    auth_token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
-    from_number = (os.getenv("TWILIO_PHONE_NUMBER") or "").strip()
+    source = os.environ if env is None else env
+    account_sid = (source.get("TWILIO_ACCOUNT_SID") or "").strip()
+    auth_token = (source.get("TWILIO_AUTH_TOKEN") or "").strip()
+    from_number = (source.get("TWILIO_PHONE_NUMBER") or "").strip()
     resolved_dry_run = (
         dry_run
         if dry_run is not None
-        else os.getenv("TWILIO_DRY_RUN", "false").lower() == "true"
+        else str(source.get("TWILIO_DRY_RUN", "false") or "false").lower() == "true"
     )
     resolved_test_mode = (
         test_mode
         if test_mode is not None
-        else os.getenv("TWILIO_TEST_MODE", "false").lower() == "true"
+        else str(source.get("TWILIO_TEST_MODE", "false") or "false").lower() == "true"
     )
 
     if resolved_dry_run:
@@ -797,3 +800,15 @@ VerifyTwilioSMSIntegration = verify_twilio_sms_integration
 Verify_twilio_sms_integration = verify_twilio_sms_integration
 verify_twilio_sms_status = get_twilio_sms_verification_status
 verify_sms_integration = verify_twilio_sms_integration
+
+from ..provider_health import (
+    DEFAULT_PROVIDER_HEALTH_CONFIG,
+    PROVIDER_HEALTH_STATES,
+    AddProviderHealthChecks,
+    Add_provider_health_checks,
+    add_provider_health_checks,
+    check_all_providers_health,
+    check_provider_health,
+    get_provider_health_config,
+    get_provider_health_status,
+)

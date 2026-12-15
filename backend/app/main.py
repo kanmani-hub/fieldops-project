@@ -1,4 +1,4 @@
-﻿from dotenv import load_dotenv
+from dotenv import load_dotenv
 
 load_dotenv()
 from app.routes import completion_documents
@@ -49,6 +49,7 @@ from .routes import (
     admin_metrics,
     organization_settings,
     admin_tools,
+    health,
 )
 from .routes import auth as auth_routes
 from .routes.organizations import org_router, platform_router
@@ -530,6 +531,7 @@ app.include_router(admin_retention.router)
 app.include_router(admin_queue.router)
 app.include_router(admin_dlq.router)
 app.include_router(admin_metrics.router)
+app.include_router(health.router)
 app.include_router(organization_settings.router)
 app.include_router(admin_tools.router)
 app.include_router(admin_agent_tracking.router)
