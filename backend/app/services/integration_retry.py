@@ -31,6 +31,7 @@ from .integration_errors import (
     normalize_integration_error,
     sanitize_integration_error,
 )
+from .integration_logs import emit_integration_log, measure_latency_ms
 from .integration_timeouts import (
     ensure_no_open_db_transaction,
     record_provider_timeout_metric,
@@ -450,6 +451,7 @@ class IntegrationRetryExecutor:
         tenant_id: str | None,
         entity_id: str | None,
         correlation_id: str,
+        latency_ms: int = 0,
         async_mode: bool = False,
     ) -> float:
         self._incr_metric("retries_total")
@@ -460,30 +462,80 @@ class IntegrationRetryExecutor:
             if async_mode
             else "Retrying transient integration error"
         )
-        logger.warning(
-            f"{prefix}: provider=%s category=%s attempt=%s/%s delay=%.2fs strategy=%s",
-            provider,
-            std_err.category.value,
-            attempt,
-            max_attempts,
-            delay,
-            self.policy.strategy,
-            extra={
-                "provider": provider,
-                "operation": operation,
-                "error_category": std_err.category.value,
-                "attempt": attempt,
-                "max_attempts": max_attempts,
+        emit_integration_log(
+            logger,
+            logging.WARNING,
+            event_name="integration.call.retried",
+            provider=provider,
+            operation=operation,
+            status="RETRYING",
+            latency_ms=latency_ms,
+            correlation_id=correlation_id,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            attempt=attempt,
+            max_attempts=max_attempts,
+            error_category=std_err.category.value,
+            reason=std_err.safe_message,
+            extra_fields={
                 "delay_seconds": delay,
                 "max_delay_seconds": self.policy.max_delay_seconds,
                 "backoff_strategy": self.policy.strategy,
                 "jitter_enabled": self.policy.jitter,
-                "tenant_id": tenant_id,
-                "entity_id": entity_id,
-                "correlation_id": correlation_id,
             },
+            summary_prefix=f"{prefix} (delay={delay:.2f}s, strategy={self.policy.strategy})",
         )
         return delay
+
+    def _emit_terminal_failure(
+        self,
+        *,
+        attempt: int,
+        max_attempts: int,
+        provider: str,
+        operation: str,
+        std_err: IntegrationError,
+        tenant_id: str | None,
+        entity_id: str | None,
+        correlation_id: str,
+        latency_ms: int,
+        delivery_id: int | None,
+        technician_id: str | None,
+        job_id: str | None,
+        async_mode: bool = False,
+    ) -> None:
+        self._incr_metric("terminal_total")
+        persist_terminal_failure(
+            self.db,
+            error=std_err,
+            delivery_id=delivery_id,
+            technician_id=technician_id,
+            job_id=job_id,
+            attempts_used=attempt,
+        )
+        prefix = (
+            "Async integration terminal failure"
+            if async_mode
+            else "Integration terminal failure"
+        )
+        emit_integration_log(
+            logger,
+            logging.ERROR,
+            event_name="integration.call.failed",
+            provider=provider,
+            operation=operation,
+            status="FAILED",
+            latency_ms=latency_ms,
+            correlation_id=correlation_id,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            attempt=attempt,
+            max_attempts=max_attempts,
+            error_category=std_err.category.value,
+            reason=std_err.safe_message,
+            extra_fields={"attempts_used": attempt},
+            summary_prefix=f"{prefix} after {attempt}/{max_attempts} attempt(s)",
+        )
 
     def _should_retry(
         self,
@@ -549,11 +601,27 @@ class IntegrationRetryExecutor:
 
         for attempt in range(1, max_attempts + 1):
             self._incr_metric("attempts_total")
+            attempt_start = time.monotonic()
             try:
                 result = fn()
                 self._store_idempotent_result(idem_key, result)
+                emit_integration_log(
+                    logger,
+                    logging.INFO,
+                    event_name="integration.call.succeeded",
+                    provider=provider,
+                    operation=operation,
+                    status="SUCCEEDED",
+                    latency_ms=measure_latency_ms(attempt_start),
+                    correlation_id=resolved_corr,
+                    tenant_id=tenant_id,
+                    entity_id=entity_id,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                )
                 return result
             except BaseException as exc:
+                attempt_latency_ms = measure_latency_ms(attempt_start)
                 can_retry, std_err = self._should_retry(
                     exc,
                     retry_predicate=retry_predicate,
@@ -577,30 +645,20 @@ class IntegrationRetryExecutor:
                         fallback_used=False,
                     )
                 if not can_retry or attempt >= max_attempts:
-                    self._incr_metric("terminal_total")
-                    persist_terminal_failure(
-                        self.db,
-                        error=std_err,
+                    self._emit_terminal_failure(
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        provider=provider,
+                        operation=operation,
+                        std_err=std_err,
+                        tenant_id=tenant_id,
+                        entity_id=entity_id,
+                        correlation_id=resolved_corr,
+                        latency_ms=attempt_latency_ms,
                         delivery_id=delivery_id,
                         technician_id=technician_id,
                         job_id=job_id,
-                        attempts_used=attempt,
-                    )
-                    logger.error(
-                        "Integration terminal failure after %s/%s attempt(s): provider=%s category=%s",
-                        attempt,
-                        max_attempts,
-                        provider,
-                        std_err.category.value,
-                        extra={
-                            "provider": provider,
-                            "operation": operation,
-                            "error_category": std_err.category.value,
-                            "attempts_used": attempt,
-                            "tenant_id": tenant_id,
-                            "entity_id": entity_id,
-                            "correlation_id": resolved_corr,
-                        },
+                        async_mode=False,
                     )
                     if raise_raw_exception:
                         raise
@@ -615,6 +673,7 @@ class IntegrationRetryExecutor:
                     tenant_id=tenant_id,
                     entity_id=entity_id,
                     correlation_id=resolved_corr,
+                    latency_ms=attempt_latency_ms,
                     async_mode=False,
                 )
                 if delay > 0:
@@ -662,11 +721,27 @@ class IntegrationRetryExecutor:
 
         for attempt in range(1, max_attempts + 1):
             self._incr_metric("attempts_total")
+            attempt_start = time.monotonic()
             try:
                 result = await coro_fn()
                 self._store_idempotent_result(idem_key, result)
+                emit_integration_log(
+                    logger,
+                    logging.INFO,
+                    event_name="integration.call.succeeded",
+                    provider=provider,
+                    operation=operation,
+                    status="SUCCEEDED",
+                    latency_ms=measure_latency_ms(attempt_start),
+                    correlation_id=resolved_corr,
+                    tenant_id=tenant_id,
+                    entity_id=entity_id,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                )
                 return result
             except BaseException as exc:
+                attempt_latency_ms = measure_latency_ms(attempt_start)
                 can_retry, std_err = self._should_retry(
                     exc,
                     retry_predicate=retry_predicate,
@@ -690,30 +765,20 @@ class IntegrationRetryExecutor:
                         fallback_used=False,
                     )
                 if not can_retry or attempt >= max_attempts:
-                    self._incr_metric("terminal_total")
-                    persist_terminal_failure(
-                        self.db,
-                        error=std_err,
+                    self._emit_terminal_failure(
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        provider=provider,
+                        operation=operation,
+                        std_err=std_err,
+                        tenant_id=tenant_id,
+                        entity_id=entity_id,
+                        correlation_id=resolved_corr,
+                        latency_ms=attempt_latency_ms,
                         delivery_id=delivery_id,
                         technician_id=technician_id,
                         job_id=job_id,
-                        attempts_used=attempt,
-                    )
-                    logger.error(
-                        "Async integration terminal failure after %s/%s attempt(s): provider=%s category=%s",
-                        attempt,
-                        max_attempts,
-                        provider,
-                        std_err.category.value,
-                        extra={
-                            "provider": provider,
-                            "operation": operation,
-                            "error_category": std_err.category.value,
-                            "attempts_used": attempt,
-                            "tenant_id": tenant_id,
-                            "entity_id": entity_id,
-                            "correlation_id": resolved_corr,
-                        },
+                        async_mode=True,
                     )
                     if raise_raw_exception:
                         raise
@@ -728,6 +793,7 @@ class IntegrationRetryExecutor:
                     tenant_id=tenant_id,
                     entity_id=entity_id,
                     correlation_id=resolved_corr,
+                    latency_ms=attempt_latency_ms,
                     async_mode=True,
                 )
                 if delay > 0:

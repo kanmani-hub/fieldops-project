@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import time
 import uuid
 import logging
 
@@ -50,6 +51,18 @@ from .integration_errors import (
     get_common_integration_error_status,
     normalize_integration_error,
     sanitize_integration_error,
+)
+from .integration_logs import (
+    DEFAULT_INTEGRATION_LOGS_CONFIG,
+    INTEGRATION_LOG_EVENTS,
+    AddIntegrationLogs,
+    Add_integration_logs,
+    add_integration_logs,
+    emit_integration_log,
+    get_integration_logs_config,
+    get_integration_logs_status,
+    measure_latency_ms,
+    resolve_log_correlation_id,
 )
 from .integration_timeouts import (
     DEFAULT_PROVIDER_TIMEOUT_CONFIG,
@@ -471,16 +484,19 @@ class SendGridEmailService:
         if tenant_id is not None and not norm_tenant:
             return EmailResult(False, error="tenant_id must not be empty.")
 
+        resolved_corr = resolve_log_correlation_id(correlation_id)
+        entity_str = str(job_id) if job_id is not None else None
+        send_start = time.monotonic()
+
         log_extra: dict[str, Any] = {
             "provider": "SendGrid",
             "channel": "email",
+            "correlation_id": resolved_corr,
         }
         if norm_tenant:
             log_extra["tenant_id"] = norm_tenant
-        if correlation_id:
-            log_extra["correlation_id"] = str(correlation_id)
-        if job_id:
-            log_extra["job_id"] = str(job_id)
+        if entity_str:
+            log_extra["job_id"] = entity_str
 
         try:
             recipient = self.validate_recipient(to_email)
@@ -492,18 +508,38 @@ class SendGridEmailService:
             if not isinstance(html_body, str) or not html_body.strip():
                 raise ValueError("HTML email body is required.")
         except ValueError as exc:
-            logger.warning(
-                "SendGrid email rejected due to invalid input: %s",
-                str(exc),
-                extra=log_extra,
+            emit_integration_log(
+                logger,
+                logging.WARNING,
+                event_name="integration.call.failed",
+                provider="sendgrid",
+                operation="send_email",
+                status="VALIDATION_FAILED",
+                latency_ms=measure_latency_ms(send_start),
+                correlation_id=resolved_corr,
+                tenant_id=norm_tenant,
+                entity_id=entity_str,
+                error_category="VALIDATION",
+                reason=str(exc),
+                summary_prefix="SendGrid email rejected due to invalid input",
             )
             return EmailResult(False, error=str(exc))
 
         if self.test_mode:
             message_id = f"SGTEST_{uuid.uuid4().hex[:16]}"
-            logger.info(
-                "SendGrid email simulated in test mode",
-                extra={**log_extra, "message_id": message_id, "status_code": 202},
+            emit_integration_log(
+                logger,
+                logging.INFO,
+                event_name="integration.call.succeeded",
+                provider="sendgrid",
+                operation="send_email",
+                status="SIMULATED",
+                latency_ms=measure_latency_ms(send_start),
+                correlation_id=resolved_corr,
+                tenant_id=norm_tenant,
+                entity_id=entity_str,
+                extra_fields={"message_id": message_id, "status_code": 202},
+                summary_prefix="SendGrid email simulated in test mode",
             )
             return EmailResult(
                 success=True,
@@ -519,9 +555,20 @@ class SendGridEmailService:
         )
         if not cred_status["credentials_valid"] or self._client is None:
             err_msg = cred_status["validation_error"] or "SendGrid client is not configured."
-            logger.warning(
-                "SendGrid email skipped: provider configuration incomplete",
-                extra=log_extra,
+            emit_integration_log(
+                logger,
+                logging.WARNING,
+                event_name="integration.call.failed",
+                provider="sendgrid",
+                operation="send_email",
+                status="UNCONFIGURED",
+                latency_ms=measure_latency_ms(send_start),
+                correlation_id=resolved_corr,
+                tenant_id=norm_tenant,
+                entity_id=entity_str,
+                error_category="AUTH",
+                reason=err_msg,
+                summary_prefix="SendGrid email skipped: provider configuration incomplete",
             )
             return EmailResult(False, error=err_msg)
 
@@ -531,7 +578,7 @@ class SendGridEmailService:
             html_body=html_body,
             plain_text=plain_text,
             tenant_id=norm_tenant,
-            correlation_id=correlation_id,
+            correlation_id=resolved_corr,
         )
 
         last_status: int | None = None
@@ -541,6 +588,7 @@ class SendGridEmailService:
             timeout_redis = None
 
         for attempt in range(self.max_retries):
+            attempt_start = time.monotonic()
             try:
                 response = await await_with_timeout_safely(
                     asyncio.to_thread(self._client.send, message),
@@ -549,9 +597,21 @@ class SendGridEmailService:
                 status_code = self._extract_status_code(response) or 500
                 if status_code in SENDGRID_ACCEPTED_STATUS_CODES:
                     message_id = self._extract_message_id(response) or uuid.uuid4().hex
-                    logger.info(
-                        "SendGrid email accepted by provider",
-                        extra={**log_extra, "status_code": status_code, "message_id": message_id},
+                    emit_integration_log(
+                        logger,
+                        logging.INFO,
+                        event_name="integration.call.succeeded",
+                        provider="sendgrid",
+                        operation="send_email",
+                        status=f"HTTP_{status_code}",
+                        latency_ms=measure_latency_ms(send_start),
+                        correlation_id=resolved_corr,
+                        tenant_id=norm_tenant,
+                        entity_id=entity_str,
+                        attempt=attempt + 1,
+                        max_attempts=self.max_retries,
+                        extra_fields={"message_id": message_id, "status_code": status_code},
+                        summary_prefix="SendGrid email accepted by provider",
                     )
                     return EmailResult(
                         success=True,
@@ -561,11 +621,25 @@ class SendGridEmailService:
                     )
 
                 last_status = status_code
-                logger.warning(
-                    "SendGrid rejected email request",
-                    extra={**log_extra, "status_code": status_code, "attempt": attempt + 1},
+                is_transient_status = status_code in SENDGRID_TRANSIENT_STATUS_CODES and attempt + 1 < self.max_retries
+                emit_integration_log(
+                    logger,
+                    logging.WARNING,
+                    event_name="integration.call.retried" if is_transient_status else "integration.call.failed",
+                    provider="sendgrid",
+                    operation="send_email",
+                    status="RETRYING" if is_transient_status else "FAILED",
+                    latency_ms=measure_latency_ms(attempt_start),
+                    correlation_id=resolved_corr,
+                    tenant_id=norm_tenant,
+                    entity_id=entity_str,
+                    attempt=attempt + 1,
+                    max_attempts=self.max_retries,
+                    error_category="RATE_LIMIT" if status_code == 429 else "PROVIDER",
+                    extra_fields={"status_code": status_code},
+                    summary_prefix="SendGrid rejected email request",
                 )
-                if status_code not in SENDGRID_TRANSIENT_STATUS_CODES or attempt + 1 >= self.max_retries:
+                if not is_transient_status:
                     return EmailResult(
                         False,
                         status_code=status_code,
@@ -573,24 +647,38 @@ class SendGridEmailService:
                     )
             except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
                 last_status = 503
-                if is_timeout_exception(exc):
+                is_to = is_timeout_exception(exc)
+                if is_to:
                     record_provider_timeout_metric(
                         timeout_redis,
                         provider="sendgrid",
                         operation="send_email",
                         timeout_seconds=self.timeout_seconds,
                         tenant_id=norm_tenant,
-                        entity_id=str(job_id) if job_id is not None else None,
-                        correlation_id=correlation_id,
+                        entity_id=entity_str,
+                        correlation_id=resolved_corr,
                         attempt=attempt + 1,
                         max_attempts=self.max_retries,
                     )
-                logger.warning(
-                    "SendGrid transport failure: %s",
-                    type(exc).__name__,
-                    extra={**log_extra, "status_code": 503, "attempt": attempt + 1},
+                will_retry = attempt + 1 < self.max_retries
+                emit_integration_log(
+                    logger,
+                    logging.WARNING if will_retry else logging.ERROR,
+                    event_name="integration.call.retried" if will_retry else "integration.call.failed",
+                    provider="sendgrid",
+                    operation="send_email",
+                    status="RETRYING" if will_retry else "FAILED",
+                    latency_ms=measure_latency_ms(attempt_start),
+                    correlation_id=resolved_corr,
+                    tenant_id=norm_tenant,
+                    entity_id=entity_str,
+                    attempt=attempt + 1,
+                    max_attempts=self.max_retries,
+                    error_category="TIMEOUT" if is_to else "NETWORK",
+                    extra_fields={"status_code": 503, "error_type": type(exc).__name__},
+                    summary_prefix=f"SendGrid transport failure: {type(exc).__name__}",
                 )
-                if attempt + 1 >= self.max_retries:
+                if not will_retry:
                     return EmailResult(
                         False,
                         status_code=503,
@@ -599,13 +687,26 @@ class SendGridEmailService:
             except Exception as exc:
                 status_code = self._extract_status_code(exc)
                 last_status = status_code
-                logger.warning(
-                    "SendGrid provider call failed: %s",
-                    type(exc).__name__,
-                    extra={**log_extra, "status_code": status_code, "attempt": attempt + 1},
-                )
                 is_transient = status_code in SENDGRID_TRANSIENT_STATUS_CODES
-                if not is_transient or attempt + 1 >= self.max_retries:
+                will_retry = bool(is_transient and attempt + 1 < self.max_retries)
+                emit_integration_log(
+                    logger,
+                    logging.WARNING if will_retry else logging.ERROR,
+                    event_name="integration.call.retried" if will_retry else "integration.call.failed",
+                    provider="sendgrid",
+                    operation="send_email",
+                    status="RETRYING" if will_retry else "FAILED",
+                    latency_ms=measure_latency_ms(attempt_start),
+                    correlation_id=resolved_corr,
+                    tenant_id=norm_tenant,
+                    entity_id=entity_str,
+                    attempt=attempt + 1,
+                    max_attempts=self.max_retries,
+                    error_category="PROVIDER",
+                    extra_fields={"status_code": status_code, "error_type": type(exc).__name__},
+                    summary_prefix=f"SendGrid provider call failed: {type(exc).__name__}",
+                )
+                if not will_retry:
                     return EmailResult(
                         False,
                         status_code=status_code,

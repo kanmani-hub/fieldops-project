@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 import json
+import logging
 import os
 import re
+import time
 import uuid
 from typing import Any
 
@@ -44,6 +46,17 @@ from .integration_timeouts import (
     is_timeout_exception,
     record_provider_timeout_metric,
     resolve_provider_timeout,
+)
+from .integration_logs import (
+    DEFAULT_INTEGRATION_LOGS_CONFIG,
+    INTEGRATION_LOG_EVENTS,
+    AddIntegrationLogs,
+    Add_integration_logs,
+    add_integration_logs,
+    emit_integration_log,
+    get_integration_logs_config,
+    get_integration_logs_status,
+    measure_latency_ms,
 )
 from .preferences import (
     DEFAULT_TECHNICIAN_PREFERENCES_CONFIG,
@@ -593,6 +606,7 @@ async def send_job_assignment_notification(
             )
             return sc is None or sc == 429 or sc >= 500
 
+        expo_start = time.monotonic()
         try:
             ticket = await expo_executor.execute_async(
                 _send_expo_once,
@@ -607,15 +621,24 @@ async def send_job_assignment_notification(
         except Exception as exc:
             last_error = exc
 
+        expo_latency_ms = measure_latency_ms(expo_start)
         if last_error is not None:
             failed_count += 1
-            logger.warning(
-                "Expo Push Service request failed",
-                extra={
-                    **log_extra,
-                    "technician_id": tech_id_str,
-                    "error_type": type(last_error).__name__,
-                },
+            emit_integration_log(
+                logger,
+                logging.WARNING,
+                event_name="integration.call.failed",
+                provider="expo",
+                operation="send_push",
+                status="FAILED",
+                latency_ms=expo_latency_ms,
+                correlation_id=str(correlation_id),
+                tenant_id=norm_tenant,
+                entity_id=str(job_id),
+                error_category="TIMEOUT" if is_timeout_exception(last_error) else "PROVIDER",
+                reason=type(last_error).__name__,
+                extra_fields={"technician_id": tech_id_str, "masked_token": mask_push_token(token_str)},
+                summary_prefix="Expo Push Service request failed",
             )
             delivery_ids.append(
                 _record_delivery(
@@ -631,6 +654,20 @@ async def send_job_assignment_notification(
 
         if ticket.get("status") == "ok":
             sent_count += 1
+            emit_integration_log(
+                logger,
+                logging.INFO,
+                event_name="integration.call.succeeded",
+                provider="expo",
+                operation="send_push",
+                status="DELIVERED",
+                latency_ms=expo_latency_ms,
+                correlation_id=str(correlation_id),
+                tenant_id=norm_tenant,
+                entity_id=str(job_id),
+                extra_fields={"technician_id": tech_id_str, "masked_token": mask_push_token(token_str)},
+                summary_prefix="Expo Push Service notification delivered",
+            )
             delivery_ids.append(
                 _record_delivery(
                     db,

@@ -27,6 +27,17 @@ from .integration_errors import (
     normalize_integration_error,
     sanitize_integration_error,
 )
+from .integration_logs import (
+    DEFAULT_INTEGRATION_LOGS_CONFIG,
+    INTEGRATION_LOG_EVENTS,
+    AddIntegrationLogs,
+    Add_integration_logs,
+    add_integration_logs,
+    emit_integration_log,
+    get_integration_logs_config,
+    get_integration_logs_status,
+    measure_latency_ms,
+)
 from .integration_timeouts import (
     DEFAULT_PROVIDER_TIMEOUT_CONFIG,
     PROVIDER_OPERATION_TIMEOUTS,
@@ -874,19 +885,22 @@ class GoogleMapsClient:
         *,
         tenant_id: str | None = None,
         entity_id: str | None = None,
+        operation: str = "distance_matrix",
     ):
-        logger.info(
-            "Google Maps Distance Matrix API call complete",
-            extra={
-                "origin": origin,
-                "destination": destination,
-                "api_status": api_status,
-                "latency_ms": latency_ms,
-                "correlation_id": correlation_id,
-                "tenant_id": tenant_id or self.tenant_id,
-                "entity_id": entity_id or self.entity_id,
-                "provider": "Google Maps",
-            }
+        _ = (origin, destination)  # Do not log raw coordinates or street addresses
+        is_ok = str(api_status or "").strip().upper() in {"OK", "CACHED", "SUCCEEDED"}
+        emit_integration_log(
+            logger,
+            logging.INFO if is_ok else logging.WARNING,
+            event_name="integration.call.succeeded" if is_ok else "integration.call.failed",
+            provider="google_maps",
+            operation=operation,
+            status=str(api_status or "UNKNOWN").upper(),
+            latency_ms=latency_ms,
+            correlation_id=correlation_id,
+            tenant_id=tenant_id or self.tenant_id,
+            entity_id=entity_id or self.entity_id,
+            summary_prefix="Google Maps Distance Matrix API call complete",
         )
 
     def _fallback_route(self, origin_lat: float, origin_lng: float, dest_lat: float, dest_lng: float) -> dict:
@@ -1051,19 +1065,23 @@ class GoogleMapsClient:
                             self.cb.record_success()
                             latency_ms = int((time.time() - start_time) * 1000)
                             self._record_metric_latency(latency_ms / 1000.0)
-                            logger.info(
-                                "Google Maps distance calculation succeeded",
-                                extra={
-                                    "provider": "Google Maps",
-                                    "operation": "calculate_distance",
+                            emit_integration_log(
+                                logger,
+                                logging.INFO,
+                                event_name="integration.call.succeeded",
+                                provider="google_maps",
+                                operation="calculate_distance",
+                                status="OK",
+                                latency_ms=latency_ms,
+                                correlation_id=resolved_corr,
+                                tenant_id=resolved_tenant,
+                                entity_id=resolved_entity,
+                                extra_fields={
                                     "source": "google_maps",
                                     "fallback_used": False,
-                                    "latency_ms": latency_ms,
                                     "distance_unit": "km",
-                                    "tenant_id": resolved_tenant,
-                                    "entity_id": resolved_entity,
-                                    "correlation_id": resolved_corr,
                                 },
+                                summary_prefix="Google Maps distance calculation succeeded",
                             )
                             return {
                                 "status": "CALCULATED",
@@ -1121,21 +1139,28 @@ class GoogleMapsClient:
                     return _haversine_result(f"http_status:{resp.status}")
         except Exception as e:
             self.cb.record_failure()
+            is_to = isinstance(e, asyncio.TimeoutError)
             self._record_metric_failure(
-                "timeout" if isinstance(e, asyncio.TimeoutError) else "network_error",
+                "timeout" if is_to else "network_error",
                 operation="distance",
                 tenant_id=resolved_tenant,
                 entity_id=resolved_entity,
                 correlation_id=resolved_corr,
             )
-            logger.warning(
-                "Google Maps distance request failed (%s); using Haversine fallback",
-                _sanitize_maps_error(e),
-                extra={
-                    "tenant_id": resolved_tenant,
-                    "entity_id": resolved_entity,
-                    "correlation_id": resolved_corr,
-                },
+            emit_integration_log(
+                logger,
+                logging.WARNING,
+                event_name="integration.call.fallback",
+                provider="google_maps",
+                operation="calculate_distance",
+                status="FALLBACK",
+                latency_ms=int((time.time() - start_time) * 1000),
+                correlation_id=resolved_corr,
+                tenant_id=resolved_tenant,
+                entity_id=resolved_entity,
+                error_category="TIMEOUT" if is_to else "NETWORK",
+                reason=_sanitize_maps_error(e),
+                summary_prefix=f"Google Maps distance request failed ({_sanitize_maps_error(e)}); using Haversine fallback",
             )
             return _haversine_result("provider_exception")
 

@@ -31,6 +31,18 @@ from ..integration_timeouts import (
     resolve_provider_timeout,
 )
 
+from ..integration_logs import (
+    DEFAULT_INTEGRATION_LOGS_CONFIG,
+    INTEGRATION_LOG_EVENTS,
+    AddIntegrationLogs,
+    Add_integration_logs,
+    add_integration_logs,
+    emit_integration_log,
+    get_integration_logs_config,
+    get_integration_logs_status,
+    measure_latency_ms,
+    resolve_log_correlation_id,
+)
 from ..integration_retry import (
     DEFAULT_EXPONENTIAL_BACKOFF_CONFIG,
     DEFAULT_INTEGRATION_RETRY_CONFIG,
@@ -372,13 +384,27 @@ class TwilioSMSService:
                     type(redis_exc).__name__,
                 )
 
+        send_start = time.monotonic()
+        resolved_corr = resolve_log_correlation_id(correlation_id)
+        masked_recipient = mask_phone_number(formatted_number)
+
         try:
             if self.dry_run:
-                logger.info(
-                    "SMS dry-run | recipient=%s | body_preview=%s | timestamp=%s",
-                    formatted_number,
-                    body[:50],
-                    datetime.now(timezone.utc).isoformat(),
+                emit_integration_log(
+                    logger,
+                    logging.INFO,
+                    event_name="integration.call.succeeded",
+                    provider="twilio",
+                    operation="send_sms",
+                    status="DRY_RUN",
+                    latency_ms=measure_latency_ms(send_start),
+                    correlation_id=resolved_corr,
+                    tenant_id=norm_tenant,
+                    extra_fields={
+                        "recipient_masked": masked_recipient,
+                        "body_length": len(body),
+                    },
+                    summary_prefix="SMS dry-run",
                 )
 
                 return SMSResult(
@@ -389,11 +415,21 @@ class TwilioSMSService:
                 )
 
             if self.test_mode:
-                logger.info(
-                    "SMS test mode | recipient=%s | body_preview=%s | timestamp=%s",
-                    formatted_number,
-                    body[:50],
-                    datetime.now(timezone.utc).isoformat(),
+                emit_integration_log(
+                    logger,
+                    logging.INFO,
+                    event_name="integration.call.succeeded",
+                    provider="twilio",
+                    operation="send_sms",
+                    status="TEST",
+                    latency_ms=measure_latency_ms(send_start),
+                    correlation_id=resolved_corr,
+                    tenant_id=norm_tenant,
+                    extra_fields={
+                        "recipient_masked": masked_recipient,
+                        "body_length": len(body),
+                    },
+                    summary_prefix="SMS test mode",
                 )
 
                 return SMSResult(
@@ -410,16 +446,25 @@ class TwilioSMSService:
                 max_retries=bounded_retries,
                 status_callback=status_callback,
                 tenant_id=norm_tenant,
-                correlation_id=correlation_id,
+                correlation_id=resolved_corr,
             )
 
-            logger.info(
-                "SMS sent | recipient=%s | body_preview=%s | status=%s | sid=%s | timestamp=%s",
-                formatted_number,
-                body[:50],
-                message.status,
-                message.sid,
-                datetime.now(timezone.utc).isoformat(),
+            emit_integration_log(
+                logger,
+                logging.INFO,
+                event_name="integration.call.succeeded",
+                provider="twilio",
+                operation="send_sms",
+                status=str(message.status or "SENT").upper(),
+                latency_ms=measure_latency_ms(send_start),
+                correlation_id=resolved_corr,
+                tenant_id=norm_tenant,
+                extra_fields={
+                    "masked_sid": mask_sid(message.sid),
+                    "recipient_masked": masked_recipient,
+                    "body_length": len(body),
+                },
+                summary_prefix="SMS sent",
             )
 
             # Store the initial delivery status using the Twilio SID as the Redis key.
@@ -475,13 +520,25 @@ class TwilioSMSService:
 
         except (TwilioRestException, TimeoutError) as exc:
             status_code, error_message = self._map_twilio_error(exc)
+            classified = classify_twilio_error(exc)
 
-            logger.error(
-                "SMS failed | recipient=%s | body_preview=%s | status=failed | error_code=%s | timestamp=%s",
-                formatted_number,
-                body[:50],
-                getattr(exc, "code", None),
-                datetime.now(timezone.utc).isoformat(),
+            emit_integration_log(
+                logger,
+                logging.ERROR,
+                event_name="integration.call.failed",
+                provider="twilio",
+                operation="send_sms",
+                status="FAILED",
+                latency_ms=measure_latency_ms(send_start),
+                correlation_id=resolved_corr,
+                tenant_id=norm_tenant,
+                error_category=str(classified.get("category") or "PROVIDER").upper(),
+                reason=error_message,
+                extra_fields={
+                    "recipient_masked": masked_recipient,
+                    "error_code": str(status_code),
+                },
+                summary_prefix="SMS failed",
             )
 
             return SMSResult(
