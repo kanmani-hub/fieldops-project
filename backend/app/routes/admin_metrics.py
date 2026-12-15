@@ -11,6 +11,11 @@ from app.services.google_maps_client import (
     get_maps_quota_monitoring_report,
     get_maps_quota_monitoring_status,
 )
+from app.services.integration_metrics import (
+    format_integration_metrics_prometheus,
+    get_integration_metrics_report,
+    get_integration_metrics_status,
+)
 from app.services.provider_health import (
     check_all_providers_health,
     format_provider_health_prometheus,
@@ -510,4 +515,52 @@ def get_providers_health_prometheus_route(
         correlation_id=resolved_corr,
     )
     return format_provider_health_prometheus(report)
+
+
+@router.get("/integrations/status")
+def get_integration_metrics_status_route(
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+) -> dict:
+    """Return canonical status contract for integration metrics."""
+    _ = current_user
+    return get_integration_metrics_status()
+
+
+@router.get("/integrations")
+def get_integration_metrics_route(
+    provider: Optional[str] = Query(default=None),
+    operation: Optional[str] = Query(default=None),
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+    redis_client=Depends(get_redis_client),
+) -> dict:
+    """Expose low-cardinality provider and operation integration metrics."""
+    _enforce_metrics_tenant_access(current_user, x_tenant_id)
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    return get_integration_metrics_report(
+        redis_client,
+        provider=provider,
+        operation=operation,
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
+
+
+@router.get("/integrations/prometheus", response_class=PlainTextResponse)
+def get_integration_metrics_prometheus_route(
+    correlation_id: Optional[str] = Header(None, alias="X-Correlation-ID"),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+    current_user: AuthenticatedUser = Depends(require_permission(Permission.PLATFORM_HEALTH)),
+    redis_client=Depends(get_redis_client),
+) -> str:
+    """Export third-party integration metrics in Prometheus exposition format."""
+    _enforce_metrics_tenant_access(current_user, x_tenant_id)
+    resolved_corr = correlation_id if isinstance(correlation_id, str) else None
+    report = get_integration_metrics_report(
+        redis_client,
+        tenant_id=current_user.tenant_id,
+        correlation_id=resolved_corr,
+    )
+    return format_integration_metrics_prometheus(report)
 

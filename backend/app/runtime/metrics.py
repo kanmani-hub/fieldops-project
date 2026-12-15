@@ -149,6 +149,12 @@ class MetricsCollector:
         }
 
     def snapshot(self) -> dict[str, Any]:
+        try:
+            from app.services.integration_metrics import snapshot_in_memory_integration_metrics
+
+            integration_snapshot = snapshot_in_memory_integration_metrics()
+        except Exception:
+            integration_snapshot = {"totals": {}, "dimensions": {}}
         snapshot = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "tasks_total": self.tasks_total,
@@ -161,6 +167,7 @@ class MetricsCollector:
             "queue_depth": self.queue_depth,
             "active_agents": self.active_agents,
             "provider_health": dict(self._provider_health),
+            "integration_metrics": integration_snapshot,
             "alerts": self.alerts(),
         }
         return snapshot

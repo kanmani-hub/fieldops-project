@@ -32,6 +32,7 @@ from .integration_errors import (
     sanitize_integration_error,
 )
 from .integration_logs import emit_integration_log, measure_latency_ms
+from .integration_metrics import record_integration_metric
 from .integration_timeouts import (
     ensure_no_open_db_transaction,
     record_provider_timeout_metric,
@@ -457,6 +458,14 @@ class IntegrationRetryExecutor:
         self._incr_metric("retries_total")
         delay = self.policy.compute_backoff(attempt)
         self._incr_metric("backoff_delay_ms_total", max(0, int(round(delay * 1000))))
+        record_integration_metric(
+            self.redis,
+            provider=provider,
+            operation=operation,
+            retry=1,
+            timeout=1 if std_err.category == IntegrationErrorCategory.TIMEOUT else 0,
+            latency_ms=latency_ms,
+        )
         prefix = (
             "Retrying transient async integration error"
             if async_mode
@@ -505,6 +514,14 @@ class IntegrationRetryExecutor:
         async_mode: bool = False,
     ) -> None:
         self._incr_metric("terminal_total")
+        record_integration_metric(
+            self.redis,
+            provider=provider,
+            operation=operation,
+            failure=1,
+            timeout=1 if std_err.category == IntegrationErrorCategory.TIMEOUT else 0,
+            latency_ms=latency_ms,
+        )
         persist_terminal_failure(
             self.db,
             error=std_err,
@@ -601,10 +618,19 @@ class IntegrationRetryExecutor:
 
         for attempt in range(1, max_attempts + 1):
             self._incr_metric("attempts_total")
+            record_integration_metric(self.redis, provider=provider, operation=operation, calls=1)
             attempt_start = time.monotonic()
             try:
                 result = fn()
                 self._store_idempotent_result(idem_key, result)
+                attempt_lat = measure_latency_ms(attempt_start)
+                record_integration_metric(
+                    self.redis,
+                    provider=provider,
+                    operation=operation,
+                    success=1,
+                    latency_ms=attempt_lat,
+                )
                 emit_integration_log(
                     logger,
                     logging.INFO,
@@ -612,7 +638,7 @@ class IntegrationRetryExecutor:
                     provider=provider,
                     operation=operation,
                     status="SUCCEEDED",
-                    latency_ms=measure_latency_ms(attempt_start),
+                    latency_ms=attempt_lat,
                     correlation_id=resolved_corr,
                     tenant_id=tenant_id,
                     entity_id=entity_id,
@@ -721,10 +747,19 @@ class IntegrationRetryExecutor:
 
         for attempt in range(1, max_attempts + 1):
             self._incr_metric("attempts_total")
+            record_integration_metric(self.redis, provider=provider, operation=operation, calls=1)
             attempt_start = time.monotonic()
             try:
                 result = await coro_fn()
                 self._store_idempotent_result(idem_key, result)
+                attempt_lat = measure_latency_ms(attempt_start)
+                record_integration_metric(
+                    self.redis,
+                    provider=provider,
+                    operation=operation,
+                    success=1,
+                    latency_ms=attempt_lat,
+                )
                 emit_integration_log(
                     logger,
                     logging.INFO,
@@ -732,7 +767,7 @@ class IntegrationRetryExecutor:
                     provider=provider,
                     operation=operation,
                     status="SUCCEEDED",
-                    latency_ms=measure_latency_ms(attempt_start),
+                    latency_ms=attempt_lat,
                     correlation_id=resolved_corr,
                     tenant_id=tenant_id,
                     entity_id=entity_id,

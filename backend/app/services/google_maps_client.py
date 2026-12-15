@@ -38,6 +38,17 @@ from .integration_logs import (
     get_integration_logs_status,
     measure_latency_ms,
 )
+from .integration_metrics import (
+    DEFAULT_INTEGRATION_METRICS_CONFIG,
+    STABLE_INTEGRATION_METRIC_NAMES,
+    AddIntegrationMetrics,
+    Add_integration_metrics,
+    add_integration_metrics,
+    get_integration_metrics_config,
+    get_integration_metrics_report,
+    get_integration_metrics_status,
+    record_integration_metric,
+)
 from .integration_timeouts import (
     DEFAULT_PROVIDER_TIMEOUT_CONFIG,
     PROVIDER_OPERATION_TIMEOUTS,
@@ -744,6 +755,12 @@ class GoogleMapsClient:
 
     def _record_metric_call(self, *, operation: str = "distance_matrix"):
         safe_op = operation if operation in _VALID_METRIC_OPERATIONS else "unknown"
+        record_integration_metric(
+            self.redis,
+            provider="google_maps",
+            operation=safe_op,
+            calls=1,
+        )
         try:
             if self.redis is None:
                 return
@@ -762,11 +779,18 @@ class GoogleMapsClient:
         except Exception:
             pass
 
-    def _record_metric_latency(self, latency: float):
+    def _record_metric_latency(self, latency: float, *, operation: str = "distance_matrix"):
+        safe_latency = max(0.0, float(latency))
+        record_integration_metric(
+            self.redis,
+            provider="google_maps",
+            operation=operation,
+            success=1,
+            latency_ms=int(round(safe_latency * 1000.0)),
+        )
         try:
             if self.redis is None:
                 return
-            safe_latency = max(0.0, float(latency))
             self.redis.incrbyfloat("metrics:maps_api_latency_seconds", safe_latency)
             self.redis.incr("metrics:maps_api_latency_count")
             try:
@@ -809,6 +833,13 @@ class GoogleMapsClient:
             or self.default_correlation_id
             or correlation_id_ctx.get()
             or str(uuid.uuid4())
+        )
+        record_integration_metric(
+            self.redis,
+            provider="google_maps",
+            operation=safe_op,
+            failure=1,
+            timeout=1 if safe_reason == "timeout" else 0,
         )
         if self.redis is None:
             if safe_reason == "timeout":
@@ -976,6 +1007,12 @@ class GoogleMapsClient:
                 pass
 
         def _haversine_result(reason: str) -> dict[str, Any]:
+            record_integration_metric(
+                self.redis,
+                provider="google_maps",
+                operation="distance",
+                fallback=1,
+            )
             dist_val = round(float(haversine_distance(origin_lat, origin_lng, dest_lat, dest_lng)), 4)
             logger.info(
                 "Calculated distance via Haversine fallback: reason=%s",
@@ -1064,7 +1101,7 @@ class GoogleMapsClient:
                                 pass
                             self.cb.record_success()
                             latency_ms = int((time.time() - start_time) * 1000)
-                            self._record_metric_latency(latency_ms / 1000.0)
+                            self._record_metric_latency(latency_ms / 1000.0, operation="distance")
                             emit_integration_log(
                                 logger,
                                 logging.INFO,

@@ -64,6 +64,17 @@ from .integration_logs import (
     measure_latency_ms,
     resolve_log_correlation_id,
 )
+from .integration_metrics import (
+    DEFAULT_INTEGRATION_METRICS_CONFIG,
+    STABLE_INTEGRATION_METRIC_NAMES,
+    AddIntegrationMetrics,
+    Add_integration_metrics,
+    add_integration_metrics,
+    get_integration_metrics_config,
+    get_integration_metrics_report,
+    get_integration_metrics_status,
+    record_integration_metric,
+)
 from .integration_timeouts import (
     DEFAULT_PROVIDER_TIMEOUT_CONFIG,
     PROVIDER_OPERATION_TIMEOUTS,
@@ -589,6 +600,12 @@ class SendGridEmailService:
 
         for attempt in range(self.max_retries):
             attempt_start = time.monotonic()
+            record_integration_metric(
+                timeout_redis,
+                provider="sendgrid",
+                operation="send_email",
+                calls=1,
+            )
             try:
                 response = await await_with_timeout_safely(
                     asyncio.to_thread(self._client.send, message),
@@ -597,6 +614,14 @@ class SendGridEmailService:
                 status_code = self._extract_status_code(response) or 500
                 if status_code in SENDGRID_ACCEPTED_STATUS_CODES:
                     message_id = self._extract_message_id(response) or uuid.uuid4().hex
+                    attempt_lat = measure_latency_ms(attempt_start)
+                    record_integration_metric(
+                        timeout_redis,
+                        provider="sendgrid",
+                        operation="send_email",
+                        success=1,
+                        latency_ms=attempt_lat,
+                    )
                     emit_integration_log(
                         logger,
                         logging.INFO,
@@ -622,6 +647,15 @@ class SendGridEmailService:
 
                 last_status = status_code
                 is_transient_status = status_code in SENDGRID_TRANSIENT_STATUS_CODES and attempt + 1 < self.max_retries
+                attempt_lat = measure_latency_ms(attempt_start)
+                record_integration_metric(
+                    timeout_redis,
+                    provider="sendgrid",
+                    operation="send_email",
+                    failure=0 if is_transient_status else 1,
+                    retry=1 if is_transient_status else 0,
+                    latency_ms=attempt_lat,
+                )
                 emit_integration_log(
                     logger,
                     logging.WARNING,
@@ -629,7 +663,7 @@ class SendGridEmailService:
                     provider="sendgrid",
                     operation="send_email",
                     status="RETRYING" if is_transient_status else "FAILED",
-                    latency_ms=measure_latency_ms(attempt_start),
+                    latency_ms=attempt_lat,
                     correlation_id=resolved_corr,
                     tenant_id=norm_tenant,
                     entity_id=entity_str,
@@ -661,6 +695,16 @@ class SendGridEmailService:
                         max_attempts=self.max_retries,
                     )
                 will_retry = attempt + 1 < self.max_retries
+                attempt_lat = measure_latency_ms(attempt_start)
+                record_integration_metric(
+                    timeout_redis,
+                    provider="sendgrid",
+                    operation="send_email",
+                    failure=0 if will_retry else 1,
+                    retry=1 if will_retry else 0,
+                    timeout=1 if is_to else 0,
+                    latency_ms=attempt_lat,
+                )
                 emit_integration_log(
                     logger,
                     logging.WARNING if will_retry else logging.ERROR,
@@ -668,7 +712,7 @@ class SendGridEmailService:
                     provider="sendgrid",
                     operation="send_email",
                     status="RETRYING" if will_retry else "FAILED",
-                    latency_ms=measure_latency_ms(attempt_start),
+                    latency_ms=attempt_lat,
                     correlation_id=resolved_corr,
                     tenant_id=norm_tenant,
                     entity_id=entity_str,
@@ -689,6 +733,15 @@ class SendGridEmailService:
                 last_status = status_code
                 is_transient = status_code in SENDGRID_TRANSIENT_STATUS_CODES
                 will_retry = bool(is_transient and attempt + 1 < self.max_retries)
+                attempt_lat = measure_latency_ms(attempt_start)
+                record_integration_metric(
+                    timeout_redis,
+                    provider="sendgrid",
+                    operation="send_email",
+                    failure=0 if will_retry else 1,
+                    retry=1 if will_retry else 0,
+                    latency_ms=attempt_lat,
+                )
                 emit_integration_log(
                     logger,
                     logging.WARNING if will_retry else logging.ERROR,
@@ -696,7 +749,7 @@ class SendGridEmailService:
                     provider="sendgrid",
                     operation="send_email",
                     status="RETRYING" if will_retry else "FAILED",
-                    latency_ms=measure_latency_ms(attempt_start),
+                    latency_ms=attempt_lat,
                     correlation_id=resolved_corr,
                     tenant_id=norm_tenant,
                     entity_id=entity_str,

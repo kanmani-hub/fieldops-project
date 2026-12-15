@@ -162,6 +162,29 @@ class RedisCacheManager:
         report["redis_degraded_mode"] = bool(self._degraded_mode)
         return report
 
+    def get_integration_metrics(
+        self,
+        *,
+        provider: Optional[str] = None,
+        operation: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return integration telemetry report even when Redis enters degraded mode."""
+        from app.services.integration_metrics import get_integration_metrics_report
+
+        report = get_integration_metrics_report(
+            self,
+            provider=provider,
+            operation=operation,
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            correlation_id=correlation_id,
+        )
+        report["redis_degraded_mode"] = bool(self._degraded_mode)
+        return report
+
     def __getattr__(self, name):
         if name == "client":
             raise AttributeError("client attribute not initialized")
@@ -2620,6 +2643,16 @@ from app.services.google_maps_client import (
     get_maps_quota_monitoring_config,
     get_maps_quota_monitoring_report,
     get_maps_quota_monitoring_status,
+)
+from app.services.integration_metrics import (
+    DEFAULT_INTEGRATION_METRICS_CONFIG,
+    STABLE_INTEGRATION_METRIC_NAMES,
+    AddIntegrationMetrics,
+    Add_integration_metrics,
+    add_integration_metrics,
+    get_integration_metrics_config,
+    get_integration_metrics_report,
+    get_integration_metrics_status,
 )
 
 
